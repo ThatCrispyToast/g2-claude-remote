@@ -150,6 +150,13 @@ export class App {
   // open session
   private sid: string | null = null
   private session: ActiveSession | null = null
+  // The session screen is up, as the list knew the session, while its
+  // history loads: no sid, no stream, and only a double tap does anything.
+  private opening = false
+  // The session the list highlight rests on, fetched ahead of a tap; taken by
+  // openSession while fresh, and the stream catches up from it.
+  private preload: { sid: string; at: number; data: Promise<[ActiveSession, HistoryPage]> } | null = null
+  private preloadTimer: ReturnType<typeof setTimeout> | null = null
   private readonly log = new EventLog()
   private lastSeq = 0
   // Counts every open and every leave, so an open still waiting on the bridge
@@ -618,6 +625,7 @@ export class App {
     }
     this.sessions = list
     this.sessionListPage = Math.min(this.sessionListPage, this.sessionPageCount() - 1)
+    this.schedulePreload() // the highlighted row may hold another session now
     // The firmware owns the list highlight now, so no cursor to clamp here.
     // Keep the open session's metadata fresh, and detect if it went inactive.
     if (this.sid) {
@@ -717,14 +725,28 @@ export class App {
     this.resetSessionView()
     this.resetPrompts()
     this.resetSessionExtras()
+    // Onto the session screen straight away, so the glasses' rebuild and strip
+    // images overlap the bridge's reply instead of following it; the history
+    // then fills the body in place.
+    const listed = this.sessions.find((s) => s.id === sid)
+    const preloaded = this.takePreload(sid)
+    this.opening = false
+    if (listed && this.glasses && !this.glasses.unavailable) {
+      this.session = listed
+      this.opening = true
+      this.go('session')
+    }
     try {
       // Together: the session (409s if not active) and its history — the NEWEST
-      // events, oldest→newest, reaching back to some conversation.
-      const [session, history] = await Promise.all([this.rc.getSession(sid), this.rc.getHistoryPage(sid)])
+      // events, oldest→newest, reaching back to some conversation. Preloaded
+      // if the list highlight rested on it; a failed preload is fetched again.
+      const load = () => Promise.all([this.rc.getSession(sid), this.rc.getHistoryPage(sid)])
+      const [session, history] = await (preloaded ? preloaded.catch(load) : load())
       // Overtaken while the bridge answered — a second tap, another row, Back.
       // The newer open (or the list) owns the log, the stream and the screen;
       // carrying on would pour this session's events into them.
       if (run !== this.openSeq) return
+      this.opening = false
       this.sid = sid
       this.session = session
       this.recentHistory = { ...history, events: history.events.slice() }
@@ -749,6 +771,7 @@ export class App {
       this.go('session')
     } catch (e) {
       if (run !== this.openSeq) return
+      this.opening = false
       if (e instanceof BridgeError && e.isInactive) {
         this.panel.setToast('That session is no longer active.')
         await this.leaveInactive()
@@ -765,6 +788,30 @@ export class App {
         this.fail(`Could not open session.\n${(e as Error).message}`)
       }
     }
+  }
+
+  /** Fetch the highlighted list row's session once the highlight rests on it,
+   *  so a tap opens it without waiting on the bridge. One at a time, kept
+   *  PRELOAD_FRESH_MS; with glasses only, where the highlight means something. */
+  private schedulePreload(): void {
+    if (this.preloadTimer) clearTimeout(this.preloadTimer)
+    this.preloadTimer = null
+    if (this.state !== 'list' || !this.glasses || this.glasses.unavailable) return
+    this.preloadTimer = setTimeout(() => {
+      this.preloadTimer = null
+      const sid = this.state === 'list' ? this.sessionRows()[this.listSelectIndex]?.sid : undefined
+      if (!sid || (this.preload?.sid === sid && performance.now() - this.preload.at < PRELOAD_FRESH_MS)) return
+      const data = Promise.all([this.rc.getSession(sid), this.rc.getHistoryPage(sid)])
+      data.catch(() => {}) // unused if it fails: the open fetches again
+      this.preload = { sid, at: performance.now(), data }
+    }, PRELOAD_DWELL_MS)
+  }
+
+  /** The preload for `sid` if it is fresh; either way, the preload is spent. */
+  private takePreload(sid: string): Promise<[ActiveSession, HistoryPage]> | null {
+    const p = this.preload
+    this.preload = null
+    return p && p.sid === sid && performance.now() - p.at < PRELOAD_FRESH_MS ? p.data : null
   }
 
   /** Clear the open session's unread mark: it is being read, here, as it would
@@ -973,6 +1020,7 @@ export class App {
     this.recentHistory = { events: [] }
     this.historyPages = []
     this.openSeq++ // an open still in flight must not bring its session back
+    this.opening = false
     this.dropStream()
     this.sid = null
     this.deferredRead = null
@@ -1879,6 +1927,7 @@ export class App {
         if (!staleListRow) this.listSelectIndex = i
       }
     }
+    if (e.listEvent && this.state === 'list') this.schedulePreload()
     // CLICK_EVENT is 0 and protobuf omits zero-value fields, so a tap arrives with
     // eventType === undefined → coalesce to CLICK.
     const code = envelope.eventType ?? CLICK
@@ -1926,7 +1975,7 @@ export class App {
       case OsEventTypeList.LONG_PRESS_EVENT:
         // A long press on a session starts dictating, as Compose → Dictate
         // does; a tap finishes it as usual. Elsewhere it does nothing.
-        if (this.state === 'session' && this.voice?.available) void this.startVoice('send', 'glasses')
+        if (this.state === 'session' && !this.opening && this.voice?.available) void this.startVoice('send', 'glasses')
         // On the review of a dictated message: dictate more onto it.
         else if (this.state === 'confirm' && this.canDictateMore() && this.draftTapOk()) void this.startVoice('send', 'glasses', this.pendingSend?.text)
         return
@@ -1959,6 +2008,7 @@ export class App {
         break
       }
       case 'session':
+        if (this.opening) break
         this.listSelectIndex = 0
         this.archiveArmed = false
         this.go('compose')
@@ -2087,7 +2137,7 @@ export class App {
     // Only the session view reacts to scroll. Everything else is either a native
     // list (the firmware moves the highlight itself and reports it via listEvent)
     // or a screen that ignores scroll (voice / permission / error / boot).
-    if (this.state === 'session') this.onSessionScroll(dir)
+    if (this.state === 'session' && !this.opening) this.onSessionScroll(dir)
   }
 
   // ── session live ⇄ history (native firmware scroll) ────────────────────
@@ -2595,6 +2645,7 @@ export class App {
     if (state === 'compose') this.composeItems = this.composeMenu()
     this.state = state
     this.render()
+    this.schedulePreload()
   }
 
   private fail(msg: string): void {
@@ -2938,6 +2989,7 @@ ${HUD.ELL} (reply continues)`
   }
 
   private liveBody(): string {
+    if (this.opening) return `Opening session${HUD.ELL}`
     if (!this.log.lineCount) return '(no events yet)'
     // The image strip leaves the body 48 px taller: two more rows.
     return this.glasses?.imageStrips
@@ -3107,6 +3159,9 @@ ${HUD.ELL} (reply continues)`
     this.voiceRun++
     if (this.pollTimer) clearInterval(this.pollTimer)
     this.pollTimer = null
+    if (this.preloadTimer) clearTimeout(this.preloadTimer)
+    this.preloadTimer = null
+    this.preload = null
     this.closeStream()
     void this.voice?.cancel()
     if (this.hudNoteTimer) clearTimeout(this.hudNoteTimer)
@@ -3129,6 +3184,10 @@ const GESTURES = new Set<number>([CLICK, DOUBLE_CLICK, SCROLL_UP, SCROLL_DOWN, O
 /** Screens the wearer is busy on, which never blank by idling. */
 const KEEP_LIT = new Set<State>(['voice', 'confirm', 'permission', 'question', 'detail', 'reply', 'replyDetail', 'calibrate'])
 const DISPLAY_TICK_MS = 1000
+// How long the list highlight rests on a session before its history is
+// fetched ahead of a tap, and how long that fetch serves one.
+const PRELOAD_DWELL_MS = 300
+const PRELOAD_FRESH_MS = 30_000
 /** The fade-out's brightness at each step (index 0 = not fading), and the
  *  time between steps. */
 const FADE_DIM = [1, 0.66, 0.4, 0.2]
