@@ -64,6 +64,23 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(bridge._is_transcript(bridge.Event({"type": "user", "message": {
             "content": [{"type": "text", "text": "<local-command-caveat>hidden</local-command-caveat>"}]}})))
 
+    def test_history_trusts_a_fresh_session_list(self):
+        self.rc.list_events.return_value = []
+        self.rc.list_sessions.return_value = {"data": [{"id": "test", "status": "active", "connection_status": "connected"}]}
+        self.request("events")  # no list seen yet: a live look
+        self.assertEqual(self.rc.get_session.call_count, 1)
+        conn = http.client.HTTPConnection(*self.httpd.server_address, timeout=2)
+        conn.request("GET", "/api/sessions")
+        conn.getresponse().read()
+        conn.close()
+        self.assertEqual(self.request("events")[0], 200)
+        self.assertEqual(self.rc.get_session.call_count, 1)
+        self.assertEqual(self.request("send", {"text": "Go on"})[0], 200)  # an action still looks
+        self.assertEqual(self.rc.get_session.call_count, 2)
+        with patch.object(bridge.time, "monotonic", return_value=bridge.time.monotonic() + bridge.ACTIVE_FRESH_S):
+            self.request("events")
+        self.assertEqual(self.rc.get_session.call_count, 3)
+
     def test_context_and_plan_shortcuts_use_only_the_named_control(self):
         self.rc.get_context_usage.return_value = {"totalTokens": 4, "maxTokens": 20, "percentage": 20,
                                                    "categories": [{"name": "Messages", "tokens": 4}]}

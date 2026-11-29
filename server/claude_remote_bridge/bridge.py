@@ -94,6 +94,7 @@ import re
 import secrets
 import socket
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
@@ -167,6 +168,10 @@ LIST_MAX_PAGES = 5
 HISTORY_PAGE = 200
 HISTORY_MAX_PAGES = 6
 HISTORY_MIN_TRANSCRIPT = 40
+# A session the list showed active this recently needs no second upstream look
+# before a history read: the app polls the list every few seconds, so opening a
+# session from it finds the answer here. Actions still look live.
+ACTIVE_FRESH_S = 10.0
 # A JSON body this long is sent gzipped to a client that takes it: a deep
 # history is mostly repeated keys, and the phone may be on a mobile network.
 GZIP_MIN_BYTES = 2048
@@ -506,6 +511,7 @@ class _Bridge(ThreadingHTTPServer):
     def __init__(self, addr, handler, client: RemoteControlClient):
         super().__init__(addr, handler)
         self.rc = client
+        self.seen_active: dict[str, float] = {}  # sid → when the list last showed it active
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -602,6 +608,13 @@ class _Handler(BaseHTTPRequestHandler):
             raise SessionInactive(sid)
         return s
 
+    def _require_active_to_read(self, sid: str) -> None:
+        """_require_active for a read, answered by the last session list when
+        it is fresh."""
+        seen = self.server.seen_active.get(sid)  # type: ignore[attr-defined]
+        if seen is None or time.monotonic() - seen >= ACTIVE_FRESH_S:
+            self._require_active(sid)
+
     # -- local dictation ---------------------------------------------------
     def _stt(self, path: str) -> None:
         """`/api/stt/start` takes JSON; `…/audio`, `…/finish` and `…/cancel`
@@ -683,7 +696,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._stream(m["sid"])
             m = _R_EVENTS.match(path)
             if m:
-                self._require_active(m["sid"])
+                self._require_active_to_read(m["sid"])
                 query = self._query()
                 before = query.get("before", [None])[0]
                 if before is not None and not before.isdecimal():
@@ -878,6 +891,8 @@ class _Handler(BaseHTTPRequestHandler):
             cursor = page.get("next_cursor")
             if not cursor:
                 break
+        now = time.monotonic()
+        self.server.seen_active = {s["id"]: now for s in out}  # type: ignore[attr-defined]
         return out
 
     def _history(self, sid: str, limit: int, before: Optional[str] = None) -> tuple[list[Event], Optional[int]]:

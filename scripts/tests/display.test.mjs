@@ -107,6 +107,92 @@ test('all sessions and settings remain reachable within the firmware row cap', a
   assert.equal(app.state, 'settings')
 })
 
+test('a session opens on its screen at once, and only a double tap acts before its history lands', async () => {
+  const app = new App()
+  app.panel = new Proxy({}, { get: () => () => {} })
+  app.sessions = [{ id: 'one', title: 'Example', workerStatus: 'idle' }]
+  app.glasses = { unavailable: false, imageStrips: false, render() {}, showsList: () => true }
+  const shown = []
+  app.render = () => shown.push(app.layout())
+  const replies = []
+  app.rc = {
+    getSession: async (sid) => ({ id: sid, title: 'Example', workerStatus: 'idle' }),
+    getHistoryPage: () => {
+      const reply = Promise.withResolvers()
+      replies.push(reply)
+      return reply.promise
+    },
+    streamEvents: () => () => {},
+    markRead: async () => {},
+  }
+  let opened = app.openSession('one')
+  assert.equal(app.state, 'session')
+  assert.match(shown.at(-1).body, /Opening session/)
+  app.onTap()
+  app.onScroll(-1)
+  assert.equal(app.state, 'session')
+  assert.match(shown.at(-1).body, /Opening session/)
+  replies[0].resolve({ events: [] })
+  await opened
+  assert.equal(app.sid, 'one')
+  assert.doesNotMatch(shown.at(-1).body, /Opening session/)
+
+  // Back while opening: the late history does not bring the session back.
+  app.onDoubleTap()
+  opened = app.openSession('one')
+  app.onDoubleTap()
+  assert.equal(app.state, 'list')
+  replies[1].resolve({ events: [] })
+  await opened
+  assert.equal(app.state, 'list')
+  assert.equal(app.sid, null)
+})
+
+test('a session the list highlight rests on opens from its preload', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const app = new App()
+  app.panel = new Proxy({}, { get: () => () => {} })
+  app.sessions = [{ id: 'one', title: 'One', workerStatus: 'idle' }, { id: 'two', title: 'Two', workerStatus: 'idle' }]
+  app.glasses = { unavailable: false, imageStrips: false, render() {}, showsList: () => true }
+  app.render = () => {}
+  const fetched = []
+  let failNext = false
+  app.rc = {
+    getSession: async (sid) => ({ id: sid, title: 'Example', workerStatus: 'idle' }),
+    getHistoryPage: async (sid) => {
+      fetched.push(sid)
+      if (failNext) {
+        failNext = false
+        throw new Error('bridge unreachable')
+      }
+      return { events: [] }
+    },
+    streamEvents: () => () => {},
+    markRead: async () => {},
+  }
+  app.go('list')
+  t.mock.timers.tick(300)
+  assert.deepEqual(fetched, ['one']) // the highlight starts on row 0
+  app.listSelectIndex = 1
+  app.schedulePreload()
+  t.mock.timers.tick(299)
+  assert.deepEqual(fetched, ['one']) // still moving
+  t.mock.timers.tick(1)
+  assert.deepEqual(fetched, ['one', 'two'])
+  await app.openSession('two')
+  assert.equal(app.sid, 'two')
+  assert.deepEqual(fetched, ['one', 'two']) // opened from the preload
+
+  // A failed preload is fetched again by the open.
+  app.onDoubleTap()
+  failNext = true
+  t.mock.timers.tick(300)
+  assert.deepEqual(fetched, ['one', 'two', 'one'])
+  await app.openSession('one')
+  assert.equal(app.sid, 'one')
+  assert.deepEqual(fetched, ['one', 'two', 'one', 'one'])
+})
+
 test('a wake waits for the visible transcript before consuming taps or clearing unread', async () => {
   const app = new App()
   const reads = []
