@@ -43,7 +43,7 @@ import {
 } from '@evenrealities/even_hub_sdk'
 import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { LIVE_BODY_BYTES } from './config'
-import { NOTICE_H, STRIP_IMG_H, STRIP_IMG_W, noticeGreys, stripHalves, type StripLines } from './strip-image'
+import { NOTICE_H, STRIP_IMG_H, STRIP_IMG_W, STRIP_PARTS, noticeGreys, stripParts, type StripLines } from './strip-image'
 
 // ─── Firmware-supported glyph vocabulary ─────────────────────────────────────
 // The G2 firmware ships a single LVGL font. It has ASCII, Latin-1 (U+00A1–00FF),
@@ -106,8 +106,11 @@ const HDR_ID = 2
 const FTR_ID = 3
 // Between the image strip and the body: the gap between the strip's boxes.
 const STRIP_GAP = 4
-const IMG_L_ID = 4
-const IMG_R_ID = 5
+const IMG_L_ID = 4 // a notice
+const IMG_S_ID = 5 // the strip's status
+const IMG_T_ID = 6 // the strip's mark and settings
+// The strip's images in send order, by STRIP_PARTS index: the status first.
+const STRIP_SENDS = [[1, IMG_S_ID, 'imgs'], [0, IMG_T_ID, 'imgt']] as const
 // Image strips fall back to text strips after this many failed image updates
 // in a row, for the rest of the run.
 const IMAGE_FAILURES_MAX = 2
@@ -181,7 +184,7 @@ export class GlassesDisplay {
   private curItems: string[] = [] // 'list' items as applied (clamped), for tap resolution
   private curStrip = '' // 'strip' lines as drawn
   private curHasFooter = false // a 'strip' page with a footer box
-  private curImg: Record<number, Uint8Array> = {} // 'strip' image halves as applied, by container id
+  private curImg: Record<number, Uint8Array> = {} // 'strip' images as applied, by container id
   private imageFailures = 0
   private noImages = false
 
@@ -478,7 +481,7 @@ export class GlassesDisplay {
           textBox(BODY_ID, 'body', b, { x: 0, y: bodyY, w: W, h: bodyH, pad: 8 }, { capture: 1, frame: true }),
           ...(withFooter ? [textBox(FTR_ID, 'ftr', footer, { x: 0, y: H - STRIP_H, w: W, h: STRIP_H, pad: 6 }, { capture: 0, frame: true })] : []),
         ],
-        imageObject: [imageBox(IMG_L_ID, 'imgl', 0), imageBox(IMG_R_ID, 'imgr', STRIP_IMG_W)],
+        imageObject: stripImageBoxes(),
       })
       if (!ok) return this.imageFailed()
       this.kind = 'strip'
@@ -528,7 +531,7 @@ export class GlassesDisplay {
             }),
           }),
         ],
-        imageObject: [imageBox(IMG_L_ID, 'imgl', 0), imageBox(IMG_R_ID, 'imgr', STRIP_IMG_W)],
+        imageObject: stripImageBoxes(),
       })
       if (!ok) return this.imageFailed()
       this.kind = 'stripList'
@@ -562,34 +565,34 @@ export class GlassesDisplay {
     this.curTextLevel = level
   }
 
-  /** Draw the strip and send the halves whose pixels changed. Both are drawn
-   *  before either is sent, so two halves land back to back. A newer layout
-   *  waiting in the queue stops it before a send: text is never held up
-   *  behind an image, and that layout repaints the strip. */
+  /** Draw the strip and send the images whose pixels changed. All are drawn
+   *  before any is sent, so they land back to back. A newer layout waiting in
+   *  the queue stops it before a send: text is never held up behind an
+   *  image, and that layout repaints the strip. */
   private async paintStrip(status: StripLines, settings: StripLines, fitSettings = false): Promise<void> {
     const sig = [...status, ...settings, fitSettings, this.dim].join('\n')
     if (sig === this.curStrip) return
-    let halves: [Uint8Array, Uint8Array]
+    let parts: Uint8Array[]
     try {
-      halves = await stripHalves(status, settings, fitSettings, this.dim)
+      parts = await stripParts(status, settings, fitSettings, this.dim)
     } catch (err) {
       console.error('[glasses] image strip draw failed:', err)
       this.imageFailed()
       return
     }
-    for (const [i, id, name] of [[0, IMG_L_ID, 'imgl'], [1, IMG_R_ID, 'imgr']] as const) {
-      if (sameBytes(this.curImg[id], halves[i])) continue
+    for (const [i, id, name] of STRIP_SENDS) {
+      if (sameBytes(this.curImg[id], parts[i])) continue
       // Text waiting behind this (a transcript, a status) goes first; the
       // strip is repainted when that layout applies.
       if (this.pending) return
-      if (!(await this.sendImage(id, name, halves[i]))) return
-      this.curImg[id] = halves[i]
+      if (!(await this.sendImage(id, name, parts[i]))) return
+      this.curImg[id] = parts[i]
     }
     this.curStrip = sig
-    this.imageFailures = 0 // both halves landed
+    this.imageFailures = 0 // every image landed
   }
 
-  /** Send one drawn strip half. A failure invalidates the page; repeated
+  /** Send one drawn strip image. A failure invalidates the page; repeated
    *  failures switch strips to text for the rest of the run. */
   private async sendImage(id: number, name: string, greys: Uint8Array): Promise<boolean> {
     let result: ImageRawDataUpdateResult | null = null
@@ -711,8 +714,13 @@ function sameBytes(a: Uint8Array | undefined, b: Uint8Array): boolean {
   return a !== undefined && a.length === b.length && a.every((v, i) => v === b[i])
 }
 
-function imageBox(id: number, name: string, x: number): ImageContainerProperty {
-  return new ImageContainerProperty({ xPosition: x, yPosition: 0, width: STRIP_IMG_W, height: STRIP_IMG_H, containerID: id, containerName: name })
+function imageBox(id: number, name: string, x: number, w: number): ImageContainerProperty {
+  return new ImageContainerProperty({ xPosition: x, yPosition: 0, width: w, height: STRIP_IMG_H, containerID: id, containerName: name })
+}
+
+/** The strip's image containers, empty until paintStrip fills them. */
+function stripImageBoxes(): ImageContainerProperty[] {
+  return STRIP_SENDS.map(([i, id, name]) => imageBox(id, name, STRIP_PARTS[i].x, STRIP_PARTS[i].w))
 }
 
 function textBox(
