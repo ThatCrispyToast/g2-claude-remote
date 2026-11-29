@@ -23,7 +23,7 @@ test('an invalid startup recovers over an existing page, and probes a missing ho
   }
 })
 
-test('fallback handles a rejected image layout and a repeatedly failing second half', async () => {
+test('fallback handles a rejected image layout and a repeatedly failing second image', async () => {
   // Supply only the canvas operations used to produce the strip; the device
   // independently accepts/rejects the pixel transfers.
   const previous = globalThis.OffscreenCanvas
@@ -44,7 +44,7 @@ test('fallback handles a rejected image layout and a repeatedly failing second h
         },
         updateImageRawData: async ({ containerName }) => {
           images.push(containerName)
-          return containerName === 'imgl' ? sdk.ImageRawDataUpdateResult.success : sdk.ImageRawDataUpdateResult.sendFailed
+          return containerName === 'imgs' ? sdk.ImageRawDataUpdateResult.success : sdk.ImageRawDataUpdateResult.sendFailed
         },
       })
       screen.onImageFallback = () => screen.render(list)
@@ -53,7 +53,7 @@ test('fallback handles a rejected image layout and a repeatedly failing second h
       await settle()
       screen.render(strip)
       await settle()
-      assert.deepEqual(images, rejectLayout ? [] : ['imgl', 'imgr', 'imgl', 'imgr'])
+      assert.deepEqual(images, rejectLayout ? [] : ['imgs', 'imgt', 'imgs', 'imgt'])
       assert.equal(imageBuilds, 2)
       assert.equal(screen.imageStrips, false)
       assert.equal(screen.showsList(list), true)

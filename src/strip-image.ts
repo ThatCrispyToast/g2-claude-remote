@@ -2,12 +2,22 @@
 // size, so a text strip spends 42 px on one line, where a 13 px canvas font
 // fits two lines in 38. The host converts the greys to 4-bit (black is
 // "off" on the display), so the text is drawn light on black. An image can be
-// at most 288 px wide, so the strip is drawn whole and cut into two images.
-// Three boxes run across it: the mark, the status and hints, and the
-// settings.
+// at most 288 px wide, so the strip is drawn whole and cut into two images:
+// the mark and the settings box, then the status and hints box. Each send
+// costs about 200 ms on the glasses (90 of them fixed) and a rebuild blanks
+// every image, so the status, which changes most, has an image of its own,
+// and the mark rides with the settings, which change least. A fitted settings
+// box leaves the status box room to cross into the first image.
 
 export const STRIP_IMG_W = 288 // an image container's maximum width
 export const STRIP_IMG_H = 38
+const STRIP_W = 576
+/** The strip's images, left to right. Widths are even (the host packs two
+ *  pixels to a byte). */
+export const STRIP_PARTS = [
+  { x: 0, w: STRIP_IMG_W }, // the mark and settings
+  { x: STRIP_IMG_W, w: STRIP_W - STRIP_IMG_W }, // status
+] as const
 
 // Light weight, anti-aliased, with the anti-aliasing boosted (TEXT_GAMMA):
 // the nearest to the firmware font's one-pixel stems. Compared as the phone
@@ -28,15 +38,16 @@ const BOX_PAD = 8
 const LOGO_PAD = 7
 const SHADE = [255, 220] // first line bright, second (the hints) a little dimmer
 
-// The "CR" mark, left of the text: heavy strokes with flat ends, leaning
-// forward.
+// The "CR" mark, at the left: heavy strokes with flat ends, leaning forward.
 const LOGO_H = 28
 const LOGO_Y = 5
 const STROKE = 6.5
 const LEAN = 0.22 // horizontal shift per px of height
 const LOGO_W = 50 + Math.ceil(LEAN * LOGO_H)
 const LOGO_BOX_W = LOGO_PAD + LOGO_W + LOGO_PAD
-const SETTINGS_W = 190
+// The settings box, after the mark, fills the rest of the first image.
+const SETTINGS_X = LOGO_BOX_W + BOX_GAP
+const SETTINGS_W = STRIP_PARTS[0].w - SETTINGS_X
 
 type Ctx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
 
@@ -119,17 +130,17 @@ function context(canvas: OffscreenCanvas | HTMLCanvasElement): Ctx {
   return ctx
 }
 
-/** The whole strip, drawn once and cut at the seam into the two images' raw
+/** The whole strip, drawn once and cut into the STRIP_PARTS images' raw
  *  greys, one byte per pixel. Raw rather than PNG: the asynchronous PNG
  *  encode stalled image updates for up to 4 s on the phone, where reading the
- *  pixels back takes milliseconds. Drawn as: the mark's box, the `status` box (both lines left-aligned) and the
- *  fixed-width `settings` box at the right. Text in the status box may cross
- *  the seam. */
-export async function stripHalves(status: StripLines, settings: StripLines, fitSettings = false, brightness = 1): Promise<[Uint8Array, Uint8Array]> {
-  const full = canvasOf(2 * STRIP_IMG_W, STRIP_IMG_H)
+ *  pixels back takes milliseconds. Drawn as: the mark's box, the `settings`
+ *  box, which fills its image unless fitted to its text, and the `status` box
+ *  (both lines left-aligned) after it. */
+export async function stripParts(status: StripLines, settings: StripLines, fitSettings = false, brightness = 1): Promise<Uint8Array[]> {
+  const full = canvasOf(STRIP_W, STRIP_IMG_H)
   const ctx = context(full)
   ctx.fillStyle = '#000'
-  ctx.fillRect(0, 0, 2 * STRIP_IMG_W, STRIP_IMG_H)
+  ctx.fillRect(0, 0, STRIP_W, STRIP_IMG_H)
   ctx.font = FONT
   ctx.textBaseline = 'top'
   ctx.textAlign = 'left'
@@ -138,34 +149,34 @@ export async function stripHalves(status: StripLines, settings: StripLines, fitS
   // No settings text at all (fitted) means no settings box.
   const settingsText = Math.ceil(Math.max(...settings.map((l) => ctx.measureText(l).width)))
   const settingsW = !fitSettings ? SETTINGS_W : settingsText ? Math.min(SETTINGS_W, settingsText + 2 * BOX_PAD) : 0
-  const settingsX = 2 * STRIP_IMG_W - settingsW
-  const statusEnd = settingsW ? settingsX - BOX_GAP : 2 * STRIP_IMG_W
-  const statusX = LOGO_BOX_W + BOX_GAP
+  // The status box follows: in the second image after a full settings box,
+  // sooner after a fitted one, and in its place when there is none.
+  const statusX = settingsW ? SETTINGS_X + settingsW + BOX_GAP : SETTINGS_X
   box(ctx, 0, LOGO_BOX_W)
   drawLogo(ctx, LOGO_PAD - 1.5) // the lean puts its ink right of LOGO_W's centre
-  box(ctx, statusX, statusEnd - statusX)
-  if (settingsW) box(ctx, settingsX, settingsW)
+  box(ctx, statusX, STRIP_W - statusX)
+  if (settingsW) box(ctx, SETTINGS_X, settingsW)
   // The text goes on its own layer, drawn white, so its anti-aliasing can be
   // boosted before it is tinted to each line's shade.
-  const layer = canvasOf(2 * STRIP_IMG_W, STRIP_IMG_H)
+  const layer = canvasOf(STRIP_W, STRIP_IMG_H)
   const t = context(layer)
   t.font = FONT
   t.textBaseline = 'top'
   t.fillStyle = '#ffffff'
   for (const i of [0, 1]) {
-    t.fillText(fit(t, status[i], statusEnd - statusX - 2 * BOX_PAD), statusX + BOX_PAD, LINE_Y[i])
-    t.fillText(fit(t, settings[i], settingsW - 2 * BOX_PAD), settingsX + BOX_PAD, LINE_Y[i])
+    t.fillText(fit(t, status[i], STRIP_W - statusX - 2 * BOX_PAD), statusX + BOX_PAD, LINE_Y[i])
+    if (settingsW) t.fillText(fit(t, settings[i], settingsW - 2 * BOX_PAD), SETTINGS_X + BOX_PAD, LINE_Y[i])
   }
-  const text = t.getImageData(0, 0, 2 * STRIP_IMG_W, STRIP_IMG_H)
+  const text = t.getImageData(0, 0, STRIP_W, STRIP_IMG_H)
   const px = text.data
   for (let i = 0; i < px.length; i += 4) {
-    const shade = SHADE[Math.floor(i / 4 / (2 * STRIP_IMG_W)) < LINE_Y[1] ? 0 : 1]
+    const shade = SHADE[Math.floor(i / 4 / STRIP_W) < LINE_Y[1] ? 0 : 1]
     px[i] = px[i + 1] = px[i + 2] = shade
     px[i + 3] = Math.round(Math.pow(px[i + 3] / 255, TEXT_GAMMA) * 255)
   }
   t.putImageData(text, 0, 0)
   ctx.drawImage(layer, 0, 0)
-  return [grey(ctx, 0, brightness), grey(ctx, 1, brightness)]
+  return STRIP_PARTS.map((p) => grey(ctx, p.x, p.w, brightness))
 }
 
 export const NOTICE_H = 30
@@ -173,7 +184,7 @@ export const NOTICE_H = 30
 const NOTICE_FONT = '400 17px -apple-system, "Helvetica Neue", Roboto, Arial, sans-serif'
 
 /** A notice: `text` in a box fitted to it, at the left of a strip-wide,
- *  NOTICE_H-tall image, the rest black (off). Raw greys, as stripHalves. */
+ *  NOTICE_H-tall image, the rest black (off). Raw greys, as stripParts. */
 export function noticeGreys(text: string): Uint8Array {
   const canvas = canvasOf(STRIP_IMG_W, NOTICE_H)
   const ctx = context(canvas)
@@ -196,11 +207,11 @@ export function noticeGreys(text: string): Uint8Array {
   return out
 }
 
-/** One half's pixels as greys, one byte each. Everything is drawn in greys,
+/** One image's pixels as greys, one byte each. Everything is drawn in greys,
  *  so the red channel is the grey. */
-function grey(ctx: Ctx, half: number, brightness: number): Uint8Array {
-  const rgba = ctx.getImageData(half * STRIP_IMG_W, 0, STRIP_IMG_W, STRIP_IMG_H).data
-  const out = new Uint8Array(STRIP_IMG_W * STRIP_IMG_H)
+function grey(ctx: Ctx, x: number, w: number, brightness: number): Uint8Array {
+  const rgba = ctx.getImageData(x, 0, w, STRIP_IMG_H).data
+  const out = new Uint8Array(w * STRIP_IMG_H)
   for (let i = 0; i < out.length; i++) out[i] = Math.round(rgba[i * 4] * brightness)
   return out
 }
