@@ -275,14 +275,27 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
   view's body gets 8 rows instead of 6. `withStrip` (main.ts) converts the
   list, menus and every header-and-footer screen; prompts keep their taller
   text headers, and `promptTapOk` reads `layout()`, so they must stay `list`s.
-  - An image is at most 288 px wide, so the strip is drawn whole (text may
-    cross the seam) and cut into two halves; a half is sent only when its
-    pixels changed.
+  - An image is at most 288 px wide, so the strip is drawn whole and cut
+    between its boxes into two images (`STRIP_PARTS`): the mark with the
+    settings box, and the status box, which has the whole of the second. An
+    image is sent only when its pixels changed, so a session's status, which
+    changes most, costs one send (two on `main`'s middle cut, counted with a
+    real canvas).
+  - The image the status text starts in goes first (`StripImages.lead`). On a
+    session that is the status image. A list or a menu fits the settings box
+    to its hints, so its title is in the first image, and the second holds
+    only the box's empty end: sent first, as PR #6 had it, the title came
+    with the second send on every screen but the session's.
+  - The status box holds 272 px of text. The live view's hint line is 243 px
+    in Roboto Light, and leaves out `long dictate` behind `! needs you`,
+    which would push `dbl list` off the end. A box without Roboto draws the
+    strip in a wider font: give the simulator the font before judging a
+    clipped line.
   - Images are created empty in the rebuild and filled with
     `updateImageRawData` as raw greys, one byte per pixel (the host converts
     to 4-bit; black is off). PNG worked too, but its asynchronous encode
     stalled updates for up to 4 s on the phone (measured 2026-11-23); raw
-    greys draw in 30-130 ms and send in about 0.2 s per half.
+    greys draw in 30-130 ms and send in about 0.2 s per image.
   - A newer layout waiting in the queue stops a strip before its next image
     send, so a transcript or status is never held up behind an image.
   - Two failed image layouts in a row switch `imageStrips` off for the run and
@@ -397,6 +410,54 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
   normally while set aside. Because the Compose list varies with pending state,
   it is snapshotted into `composeItems` on entry so a mid-menu stream event
   can't desync the firmware row → action map.
+
+## Opening a session
+
+- **The glasses switch at once.** `openSession` shows the session screen as
+  the list knew the session (`opening`: body `Opening session...`, no `sid`,
+  no stream) while the bridge answers, so the rebuild and the strip images
+  overlap the fetch. Until the history is in, only a double-tap (back) acts.
+- **`opening` stays set until the history has been replayed.** A prompt found
+  in it then defers (`armPrompt`), and the closing `go('session')` presents
+  it, as when the open ran from the list. As first submitted (PR #7) the flag
+  was cleared before the replay: `armPrompt` presented the prompt and that
+  `go('session')` put the transcript back over it, so a blocked session opened
+  on its transcript with the prompt reachable only from Compose.
+- **A session that turns out inactive stays `opening` until the list is
+  back** (`leaveInactive`). With the flag cleared first, the refresh left a
+  session screen with no session under it, and a tap opened Compose there.
+- **The highlighted list row is preloaded** (`schedulePreload`): its session
+  and history are fetched `PRELOAD_DWELL_MS` after the highlight rests. One is
+  kept, for `PRELOAD_FRESH_MS` by the wall clock (the one that runs on while
+  the phone sleeps), and only while the list is lit and in front; waking the
+  screen makes one. Against the mock, an idle list costs one history read
+  about every 30 s. A row left before its fetch answers is not cancelled.
+- **A preload that has arrived opens the session in one rebuild**
+  (`loadSession` hands back the data, not a promise): no `Opening session...`,
+  no fetch, and the stream replays what came since from the preload's last
+  event. The session object kept is the list's, which a poll has usually
+  refreshed since.
+- **A preload still on its way is raced by a read made now**, and the first to
+  answer serves (`firstOf`). Waited on alone, one stuck behind a network drop
+  held the tap on `Opening session...` until its request timed out; ignored,
+  it threw away its head start (a tap 0.4 s into a 0.6 s fetch waited another
+  0.6 s instead of 0.2).
+- **What a session waits on is never taken from a preload.** A session that
+  is blocked, by the list or by a preload (arrived, or winning the race), is
+  read at the open, and a row the list shows blocked is not preloaded at all:
+  a prompt answered elsewhere in those 30 s would otherwise come up to be
+  answered a second time. What happened after a preload comes from the
+  stream's replay, in order: a prompt raised since is presented, and one
+  raised and already answered since is presented and at once retired
+  (`Prompt was answered elsewhere`), inside the tap guard.
+- **History reads trust a fresh list** (bridge 0.8.1). `GET …/events` skips
+  its own upstream look when the session list showed the session active
+  within `ACTIVE_FRESH_S` of being asked for (0.63 s against 0.83 s on a
+  400-event history, 2026-11-28). The session GET, the stream and every
+  action still check live (rule 2), and a session any of them finds inactive,
+  or that the bridge archives, is dropped from the cache. (A list asked for
+  before that and landing after can put it back for the rest of its 10 s. The
+  app's opens are not affected: they read the session too, which looks live.)
 
 ## History and the unread mark
 
@@ -591,6 +652,61 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
   quotes silently. Verified in the headless simulator: interstitial after
   connect, command reachable by native scroll, dbl-tap returns unretired on
   relaunch, tap retires on both surfaces.
+
+## Phone panel
+
+- **Three screens and two sheets** (`ui.ts`, since 1.13.0): the session list,
+  a session, Settings; over a session, the prompt sheet and the session
+  controls (the `⋯` button). Laid out after Even's app guidelines. main.ts
+  still only pushes state through the `setX()` mirrors.
+- **A prompt's sheet takes no tap for `PROMPT_TAP_GUARD_MS`** after it comes
+  up: a new prompt (`presentPrompt`) and one reopened after ✕ (`showPrompt`),
+  through a capture-phase listener on the sheet. It comes up from the bottom,
+  over the log's newest rows and the composer: a tap on its way to a tool row
+  or to `Proceed` landed on Allow, with the session rule if there was one;
+  three quick taps on Allow answered the prompt queued behind it as well; and
+  a double tap on what reopens it answered it (all reproduced in a browser).
+  The glasses' rule, for the same reason (`promptTapOk`). A redraw of the
+  same prompt (a pick) is not held.
+- **And what the sheet covered takes no tap for as long after it has gone**
+  (`promptGoneUntil`, the same listener). Deny sits over the quick sends: a
+  second tap on it, landing as the answered sheet closed, sent `Proceed`.
+  The sheet also goes when its prompt is answered elsewhere, under a finger
+  on its way to Allow.
+- **Only what is bounded goes in a sheet's head.** The head does not scroll.
+  A tool's `description` sits under the title only when it is a phrase
+  (`HEAD_DESC_CHARS`); 1,500 characters of it pushed Allow and Deny off the
+  screen. A longer one goes under the command, in the card, which scrolls.
+  The title is clamped to three lines.
+- **Nothing a reader needs lives only in the log's scroll.** A session opens
+  at the end of its log, so the status card at its top is a session's length
+  away. A prompt set aside with ✕ (`promptHidden`: the phone's sheet only,
+  nothing answered, the glasses keep theirs) is reopened from that card or
+  from the bar that then sits under the title; the aside card sits over the
+  composer it was asked from, and gives way before the composer does when the
+  keyboard leaves little room.
+- **What comes and goes has a row of its own, where nothing else moves.** The
+  reopen bar was first a chip leading the quick sends: when its prompt ended,
+  `Proceed` slid into its place. Then a bar over the composer: a growing draft
+  or dictation line pushed the quick sends up into it. Both times a tap meant
+  for it sent a message. Under the title, only the log is beneath it.
+- **A sheet is redrawn from state, never changed in place.** Every poll runs
+  `refreshSession` → `renderMeta` → `renderControls`, which rebuilds the open
+  controls sheet (its scroll position survives). A node kept from before a
+  redraw is detached: the two-tap Archive stayed armed to the eye after its
+  3 s had run out, because the timer reset a button no longer in the sheet.
+- **Opening the controls sheet asks the worker** for plan usage and changes
+  (`onLoadInfo`), as Session info does on the glasses: once per open, never
+  polled.
+- **Settings is reached from the list only**, so no session is open under it,
+  and a session opening takes the screen over. Display settings save at once
+  (`onSetDisplay`); `openSettings()` on the glasses redraws the phone's group,
+  which covers every change made there and a setup that was cancelled.
+- **Head tilt setup started from the phone runs on the glasses, from the list
+  or its settings only** (`TILT_SETUP_FROM`). Setup ends on the glasses'
+  Settings and from there the list: started over an error screen it left the
+  wearer on an offline list with the retry gone, and over a notice it dropped
+  the notice.
 
 ## Config & secrets
 

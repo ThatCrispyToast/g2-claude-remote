@@ -43,7 +43,7 @@ import {
 } from '@evenrealities/even_hub_sdk'
 import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { LIVE_BODY_BYTES } from './config'
-import { NOTICE_H, STRIP_IMG_H, STRIP_IMG_W, STRIP_PARTS, noticeGreys, stripParts, type StripLines } from './strip-image'
+import { NOTICE_H, STRIP_IMG_H, STRIP_IMG_W, STRIP_PARTS, noticeGreys, stripParts, type StripImages, type StripLines } from './strip-image'
 
 // ─── Firmware-supported glyph vocabulary ─────────────────────────────────────
 // The G2 firmware ships a single LVGL font. It has ASCII, Latin-1 (U+00A1–00FF),
@@ -109,8 +109,8 @@ const STRIP_GAP = 4
 const IMG_L_ID = 4 // a notice
 const IMG_S_ID = 5 // the strip's status
 const IMG_T_ID = 6 // the strip's mark and settings
-// The strip's images in send order, by STRIP_PARTS index: the status first.
-const STRIP_SENDS = [[1, IMG_S_ID, 'imgs'], [0, IMG_T_ID, 'imgt']] as const
+// The strip's image containers, by STRIP_PARTS index.
+const STRIP_IMGS = [[IMG_T_ID, 'imgt'], [IMG_S_ID, 'imgs']] as const
 // Image strips fall back to text strips after this many failed image updates
 // in a row, for the rest of the run.
 const IMAGE_FAILURES_MAX = 2
@@ -565,28 +565,30 @@ export class GlassesDisplay {
     this.curTextLevel = level
   }
 
-  /** Draw the strip and send the images whose pixels changed. All are drawn
-   *  before any is sent, so they land back to back. A newer layout waiting in
-   *  the queue stops it before a send: text is never held up behind an
-   *  image, and that layout repaints the strip. */
+  /** Draw the strip and send the images whose pixels changed, the one with
+   *  the status text first: that is what a screen is known by, and what
+   *  changes. All are drawn before any is sent, so they land back to back. A
+   *  newer layout waiting in the queue stops it before a send: text is never
+   *  held up behind an image, and that layout repaints the strip. */
   private async paintStrip(status: StripLines, settings: StripLines, fitSettings = false): Promise<void> {
     const sig = [...status, ...settings, fitSettings, this.dim].join('\n')
     if (sig === this.curStrip) return
-    let parts: Uint8Array[]
+    let strip: StripImages
     try {
-      parts = await stripParts(status, settings, fitSettings, this.dim)
+      strip = await stripParts(status, settings, fitSettings, this.dim)
     } catch (err) {
       console.error('[glasses] image strip draw failed:', err)
       this.imageFailed()
       return
     }
-    for (const [i, id, name] of STRIP_SENDS) {
-      if (sameBytes(this.curImg[id], parts[i])) continue
+    for (const i of [strip.lead, 1 - strip.lead]) {
+      const [id, name] = STRIP_IMGS[i]
+      if (sameBytes(this.curImg[id], strip.greys[i])) continue
       // Text waiting behind this (a transcript, a status) goes first; the
       // strip is repainted when that layout applies.
       if (this.pending) return
-      if (!(await this.sendImage(id, name, parts[i]))) return
-      this.curImg[id] = parts[i]
+      if (!(await this.sendImage(id, name, strip.greys[i]))) return
+      this.curImg[id] = strip.greys[i]
     }
     this.curStrip = sig
     this.imageFailures = 0 // every image landed
@@ -720,7 +722,7 @@ function imageBox(id: number, name: string, x: number, w: number): ImageContaine
 
 /** The strip's image containers, empty until paintStrip fills them. */
 function stripImageBoxes(): ImageContainerProperty[] {
-  return STRIP_SENDS.map(([i, id, name]) => imageBox(id, name, STRIP_PARTS[i].x, STRIP_PARTS[i].w))
+  return STRIP_IMGS.map(([id, name], i) => imageBox(id, name, STRIP_PARTS[i].x, STRIP_PARTS[i].w))
 }
 
 function textBox(

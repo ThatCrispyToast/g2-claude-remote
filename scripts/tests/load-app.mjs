@@ -14,8 +14,9 @@ export async function loadModules() {
     const { VoiceDictation } = await vite.ssrLoadModule('/src/input/voice.ts')
     const { GlassesDisplay } = await vite.ssrLoadModule('/src/glasses.ts')
     const config = await vite.ssrLoadModule('/src/config.ts')
+    const { BridgeError } = await vite.ssrLoadModule('/src/rc/types.ts')
     const sdk = await import('@evenrealities/even_hub_sdk')
-    return { App, VoiceDictation, GlassesDisplay, config, sdk }
+    return { App, VoiceDictation, GlassesDisplay, BridgeError, config, sdk }
   } finally {
     await vite.close()
   }

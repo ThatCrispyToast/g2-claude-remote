@@ -34,8 +34,8 @@ import type {
   WorkerState,
 } from './rc/types'
 import type { Notice } from './notices'
-import { BLANK_AFTER_CHOICES, EFFORTS, MODELS, MODES, QUICK_SENDS, SLASH_COMMANDS, isSlashInput, APP_TITLE, BRIDGE_URL, BRIDGE_TOKEN, DEEPGRAM_API_KEY, STT_LANGUAGE, displaySettings, isSttLanguage, loadRuntimeSettings, saveRuntimeSettings, type DisplaySettings, type RuntimeSettings, type SttSource } from './config'
-import { cleanUserEcho, isQuestionRequest, settingsLine, workerNotes, rateLimitLabel, systemActivity } from './events/format'
+import { BLANK_AFTER_CHOICES, EFFORTS, MODELS, MODES, PROMPT_TAP_GUARD_MS, QUICK_SENDS, SLASH_COMMANDS, isSlashInput, APP_TITLE, BRIDGE_URL, BRIDGE_TOKEN, DEEPGRAM_API_KEY, STT_LANGUAGE, displaySettings, isSttLanguage, loadRuntimeSettings, saveRuntimeSettings, type DisplaySettings, type RuntimeSettings, type SttSource } from './config'
+import { cleanUserEcho, isQuestionRequest, modelShort, settingsLine, workerNotes, rateLimitLabel, systemActivity } from './events/format'
 
 /** A side question on show: asking (answer + error null), answered, or failed. */
 export interface AsideView {
@@ -137,7 +137,7 @@ function relTime(iso: string | null): string {
 /** The model's display label, falling back to the raw id (or ''). */
 function modelLabel(id: string | null): string {
   if (!id) return ''
-  return MODELS.find((m) => m.id === id)?.label ?? id
+  return MODELS.find((m) => m.id === id)?.label ?? modelShort(id)
 }
 
 /** A permission mode's segment label and its longer status-line form. */
@@ -208,6 +208,9 @@ function blankLabel(s: number, lookWake: boolean): string {
   return s === 0 ? (lookWake ? 'When looking away' : 'Never') : s < 60 ? `${s} s` : `${s / 60} min`
 }
 
+/** The longest tool `description` shown under a permission sheet's title. */
+const HEAD_DESC_CHARS = 80
+
 /** Starts the bridge with local dictation (its `local-stt` extra). */
 const LOCAL_STT_COMMAND =
   'uvx --from "claude-remote-bridge[local-stt] @ git+https://github.com/ThatCrispyToast/g2-claude-remote#subdirectory=server" claude-remote-bridge'
@@ -243,6 +246,7 @@ export class Panel {
   private controlsBody: HTMLDivElement | null = null
   private controlsSub: HTMLDivElement | null = null
   private asideCard: HTMLDivElement | null = null
+  private reviewBar: HTMLButtonElement | null = null
   private scrollEl: HTMLDivElement | null = null
   private logEl: HTMLDivElement | null = null
   private sendInput: HTMLTextAreaElement | null = null
@@ -288,6 +292,10 @@ export class Panel {
    *  card offers it again. A new prompt opens it again. */
   private promptHidden = false
   private promptKey = ''
+  /** performance.now() until which a prompt that just came up takes no tap,
+   *  and until which what it covered takes none after it has gone. */
+  private promptGuardUntil = 0
+  private promptGoneUntil = 0
   private archiveArmed = false
   private archiveTimer: number | null = null
   private toastTimer: number | null = null
@@ -391,14 +399,15 @@ export class Panel {
             <div id="detailTitle" class="nav-title"></div>
             <button id="controlsBtn" type="button" class="icon-btn" aria-label="Session controls">${ICON.more}</button>
           </header>
+          <button type="button" id="reviewBar" class="review-bar" hidden></button>
 
           <div id="sessionScroll" class="scroll log-scroll">
             <div id="statusCard" class="card status"></div>
-            <div id="asideCard" class="card aside-card" hidden></div>
             <button id="olderEvents" type="button" class="btn ghost older" hidden>Earlier events</button>
             <div id="log" class="log"></div>
           </div>
 
+          <div id="asideCard" class="card aside-card" hidden></div>
           <div class="composer">
             <div id="cmdMenu" class="cmd-menu" hidden></div>
             <div class="chips">${chipsHtml}</div>
@@ -452,6 +461,7 @@ export class Panel {
     this.controlsBody = $('#controlsBody')
     this.controlsSub = $('#controlsSub')
     this.asideCard = $('#asideCard')
+    this.reviewBar = $('#reviewBar')
     this.scrollEl = $('#sessionScroll')
     this.olderButton = $('#olderEvents')
     this.olderButton?.addEventListener('click', () => void this.loadOlderEvents())
@@ -538,6 +548,21 @@ export class Panel {
     this.statusCard?.addEventListener('click', (e) => {
       if ((e.target as HTMLElement).closest('[data-review]')) this.showPrompt()
     })
+    this.reviewBar?.addEventListener('click', () => this.showPrompt())
+    // The taps a prompt's sheet must not take or pass on, stopped in the
+    // capture phase so no button hears them: on the sheet while it has just
+    // come up (presentPrompt), and on what it covered while it has just gone
+    // (syncPromptVisibility).
+    this.detailView?.addEventListener(
+      'click',
+      (e) => {
+        const onSheet = !!this.promptSheet?.contains(e.target as Node)
+        if (performance.now() >= (onSheet ? this.promptGuardUntil : this.promptGoneUntil)) return
+        e.stopPropagation()
+        e.preventDefault()
+      },
+      true,
+    )
 
     injectStyles()
     this.syncComposer()
@@ -581,7 +606,8 @@ export class Panel {
     root.querySelector<HTMLButtonElement>('#settingsBack')?.addEventListener('click', () => this.showScreen('list'))
     root.querySelector<HTMLButtonElement>('#settingsSave')?.addEventListener('click', () => {
       const language = lang?.value.trim() ?? ''
-      if (language && !isSttLanguage(language)) {
+      // Deepgram's field, hidden for Bridge: nothing to correct there.
+      if (this.cardSource === 'deepgram' && language && !isSttLanguage(language)) {
         this.setToast('Language must be a code like de, pt-BR or multi.')
         lang?.focus()
         return
@@ -675,24 +701,26 @@ export class Panel {
     if (this.settingsView && !this.settingsView.hidden) this.renderGlassesSettings()
   }
 
-  /** Two-tap Archive: the first tap arms it for 3 s. */
-  private archiveClick(btn: HTMLButtonElement): void {
-    if (!this.archiveArmed) {
-      this.archiveArmed = true
-      btn.textContent = 'Tap again to archive'
-      btn.classList.add('armed')
-      this.archiveTimer = window.setTimeout(() => {
-        this.archiveArmed = false
-        this.archiveTimer = null
-        btn.textContent = 'Archive'
-        btn.classList.remove('armed')
-      }, 3000)
-      return
-    }
+  /** Two-tap Archive: the first tap arms it for 3 s. The button is redrawn
+   *  from `archiveArmed` each time (renderControls), never changed in place:
+   *  a poll redraws the sheet too, and would leave a button that still read
+   *  armed after its 3 s had passed. */
+  private archiveClick(): void {
     if (this.archiveTimer !== null) clearTimeout(this.archiveTimer)
     this.archiveTimer = null
-    this.archiveArmed = false
-    if (this.currentSid) this.cb.onArchive(this.currentSid)
+    if (this.archiveArmed) {
+      this.archiveArmed = false
+      if (this.currentSid) this.cb.onArchive(this.currentSid)
+      this.renderControls()
+      return
+    }
+    this.archiveArmed = true
+    this.archiveTimer = window.setTimeout(() => {
+      this.archiveArmed = false
+      this.archiveTimer = null
+      this.renderControls()
+    }, 3000)
+    this.renderControls()
   }
 
   setGlassesDraft(available: boolean): void {
@@ -781,15 +809,15 @@ export class Panel {
       return
     }
     const q = m[1].toLowerCase()
-    const matches = SLASH_COMMANDS.filter(
-      (c) => c.name.toLowerCase().startsWith(q) || (!!q && c.label.toLowerCase().includes(q)),
-    )
+    // By name first: "/usage" is Plan usage, though "Context usage" has the word too.
+    const named = SLASH_COMMANDS.filter((c) => c.name.toLowerCase().startsWith(q))
+    const matches = [...named, ...SLASH_COMMANDS.filter((c) => !named.includes(c) && !!q && c.label.toLowerCase().includes(q))]
     if (matches.length === 0) {
       this.hideCommandMenu()
       return
     }
     this.cmdMatches = matches
-    if (this.cmdIndex >= matches.length) this.cmdIndex = 0
+    this.cmdIndex = 0 // typing changed the list under the highlight
     this.renderCommandMenu()
     if (this.cmdMenuEl) this.cmdMenuEl.hidden = false
   }
@@ -1275,7 +1303,7 @@ export class Panel {
     // A model this build's list lacks (a newer release) is real: it gets its
     // own segment, so the selector never shows another model in its place.
     const models = MODELS.map((m) => ({ value: m.id, label: m.label }))
-    if (model && !models.some((m) => m.value === model)) models.push({ value: model, label: model })
+    if (model && !models.some((m) => m.value === model)) models.push({ value: model, label: modelLabel(model) })
     body.appendChild(this.segmented('Model', models, model, (v) => this.cb.onSetModel(v)))
     body.appendChild(
       this.segmented(
@@ -1365,19 +1393,26 @@ export class Panel {
     archive.type = 'button'
     archive.className = `btn danger${this.archiveArmed ? ' armed' : ''}`
     archive.textContent = this.archiveArmed ? 'Tap again to archive' : 'Archive'
-    archive.addEventListener('click', () => this.archiveClick(archive))
+    archive.addEventListener('click', () => this.archiveClick())
     acts.appendChild(archive)
     body.appendChild(acts)
   }
 
   // ── Side question card ─────────────────────────────────────────────────────
-  /** The latest side question and its answer (or "asking…"), above the log. */
+  /** The latest side question and its answer (or "asking…"), over the
+   *  composer it was asked from: in the log's scroll it sat a session's length
+   *  above the reader. */
   setAside(aside: AsideView | null): void {
     const card = this.asideCard
     if (!card) return
+    // The card takes its room from the log: a reader at the log's end stays there.
+    const follow = this.nearBottom()
+    const stay = (): void => {
+      if (follow && this.scrollEl) this.scrollEl.scrollTop = this.scrollEl.scrollHeight
+    }
     card.replaceChildren()
     card.hidden = !aside
-    if (!aside) return
+    if (!aside) return stay()
     const head = document.createElement('div')
     head.className = 'notice-head'
     const label = document.createElement('span')
@@ -1396,7 +1431,12 @@ export class Panel {
     const a = document.createElement('div')
     a.className = `aside-a${aside.error ? ' err' : aside.answer == null ? ' pending' : ''}`
     a.textContent = aside.error ?? aside.answer ?? 'Asking…'
-    card.append(head, q, a)
+    // The exchange scrolls under its head, so the × stays in reach.
+    const body = document.createElement('div')
+    body.className = 'aside-body'
+    body.append(q, a)
+    card.append(head, body)
+    stay()
   }
 
   // ── Background tasks + on-demand info ───────────────────────────────────
@@ -1567,11 +1607,18 @@ export class Panel {
 
   // ── Blocking prompt (a pop-up sheet over the session) ─────────────────────
   /** Open the sheet for `kind`. A new prompt (`key` changed) opens even if the
-   *  last one was closed with ✕. */
+   *  last one was closed with ✕, and takes no tap for PROMPT_TAP_GUARD_MS: the
+   *  sheet comes up over the log and the composer, so a tap already on its
+   *  way (to open a tool row, to send "Proceed", a second Allow as the next
+   *  prompt follows) would land on Allow or Deny of a prompt nobody has read.
+   *  A redraw of the same prompt (a pick) is not a new sheet, and is not held. */
   private presentPrompt(kind: 'permission' | 'question' | 'external', key: string): HTMLElement | null {
     const sheet = this.promptSheet
     if (!sheet) return null
-    if (key !== this.promptKey) this.promptHidden = false
+    if (key !== this.promptKey) {
+      this.promptHidden = false
+      this.promptGuardUntil = performance.now() + PROMPT_TAP_GUARD_MS
+    }
     this.promptKey = key
     this.promptKind = kind
     sheet.replaceChildren()
@@ -1593,15 +1640,32 @@ export class Panel {
     this.syncPromptVisibility()
   }
 
+  /** Reopen a prompt set aside. Guarded like a new one: the sheet comes up
+   *  under the tap that asked for it, and a second tap there would answer. */
   private showPrompt(): void {
     this.promptHidden = false
+    this.promptGuardUntil = performance.now() + PROMPT_TAP_GUARD_MS
     this.syncPromptVisibility()
   }
 
   private syncPromptVisibility(): void {
     const open = this.promptKind !== 'none' && !this.promptHidden
+    // As the sheet goes, what it covered takes no tap for a moment: Deny sits
+    // over the quick sends, and a second tap on it sent "Proceed".
+    if (this.promptSheet && !open && !this.promptSheet.hidden) this.promptGoneUntil = performance.now() + PROMPT_TAP_GUARD_MS
     if (this.promptSheet) this.promptSheet.hidden = !open
     if (this.promptOverlay) this.promptOverlay.hidden = !open
+    // A prompt set aside is reopened from the status card, or, as that
+    // scrolls away with the log, from a bar under the title: a row of its
+    // own, where nothing else moves. Among the quick sends, "Proceed" slid
+    // into its place when the prompt ended; over the composer, a growing
+    // draft pushed the quick sends up into it. Either sent a message.
+    if (this.reviewBar) {
+      const follow = this.nearBottom() // the bar takes its room from the log
+      this.reviewBar.hidden = this.promptKind === 'none' || !this.promptHidden
+      this.reviewBar.textContent = this.promptKind === 'question' ? 'Answer question' : this.promptKind === 'external' ? 'Answer in Claude' : 'Review permission'
+      if (follow && this.scrollEl) this.scrollEl.scrollTop = this.scrollEl.scrollHeight
+    }
     this.renderMeta()
   }
 
@@ -1642,20 +1706,33 @@ export class Panel {
     const sheet = this.presentPrompt('permission', p.toolUseId ?? `${p.toolName}\0${formatInput(p.input)}`)
     if (!sheet) return
     const tool = p.toolName ?? 'this tool'
-    const desc = typeof p.input?.description === 'string' ? p.input.description : ''
-    this.promptHead(sheet, `Allow ${tool}?`, desc)
+    // What the tool says it is doing: a phrase (Bash's) sits under the title.
+    // A long one goes in the card below, which scrolls: the head does not, and
+    // one long enough pushed Allow and Deny off the screen.
+    const described = typeof p.input?.description === 'string' ? p.input.description : null
+    const brief = described !== null && described.length <= HEAD_DESC_CHARS
+    this.promptHead(sheet, `Allow ${tool}?`, brief ? described : '')
 
     const body = document.createElement('div')
     body.className = 'sheet-body'
     const input = formatInput(p.input)
     if (input) {
-      const pre = document.createElement('pre')
-      pre.className = 'code-card'
-      // A lone command or path reads best as itself; anything richer as JSON.
-      const keys = Object.keys(p.input ?? {}).filter((k) => k !== 'description')
+      const card = document.createElement('div')
+      card.className = 'code-card'
+      // A lone command or path reads best as itself, its description apart;
+      // anything richer as JSON, description and all.
+      const keys = Object.keys(p.input ?? {}).filter((k) => !(described !== null && k === 'description'))
       const lone = keys.length === 1 ? p.input?.[keys[0]] : undefined
+      const pre = document.createElement('pre')
       pre.textContent = typeof lone === 'string' ? lone : input
-      body.appendChild(pre)
+      card.appendChild(pre)
+      if (typeof lone === 'string' && described && !brief) {
+        const d = document.createElement('div')
+        d.className = 'card-desc'
+        d.textContent = described
+        card.appendChild(d)
+      }
+      body.appendChild(card)
     }
 
     const acts = document.createElement('div')
@@ -2258,7 +2335,9 @@ function injectStyles(): void {
     .status.action .card-sub, .status.action .status-gist { color: var(--tc-accent-2nd); }
     .status-gist { margin-top: 4px; font-size: 13px; font-weight: 400; color: var(--tc-2nd);
       display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-    .aside-card { display: flex; flex-direction: column; gap: 6px; }
+    .aside-card { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px;
+      margin: 0 var(--m) 6px; max-height: 40%; overflow: hidden; }
+    .aside-body { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
     .aside-label { font-size: 11px; font-weight: 400; color: var(--tc-2nd); }
     .aside-q { font-size: 13px; font-weight: 400; color: var(--tc-2nd); }
     .aside-a { white-space: pre-wrap; }
@@ -2292,6 +2371,8 @@ function injectStyles(): void {
       font: 400 12px/1.5 var(--mono); letter-spacing: 0; color: var(--tc-1st); white-space: pre-wrap; word-break: break-word; }
     .tool-input { background: var(--bc-2nd); }
     .code-card { flex: 0 0 auto; background: var(--bc-1st); border-radius: var(--r); max-height: 30vh; font-size: 13px; }
+    .code-card pre { margin: 0; font: inherit; white-space: pre-wrap; word-break: break-word; }
+    .card-desc { margin-top: 10px; font: 300 13px/1.45 var(--font); letter-spacing: -0.01em; color: var(--tc-2nd); }
 
     /* ── Composer (a white sheet pinned under the log) ───────────────────── */
     .composer { position: relative; flex: 0 0 auto; display: flex; flex-direction: column; gap: 8px;
@@ -2302,6 +2383,9 @@ function injectStyles(): void {
     .chip { flex: 0 0 auto; height: 32px; padding: 0 12px; border: 0; border-radius: var(--r);
       background: var(--bc-2nd); font-size: 13px; font-weight: 400; white-space: nowrap; }
     .chip:active { background: var(--bc-4th); }
+    .review-bar { flex: 0 0 auto; height: 36px; margin: 0 var(--m) 6px; padding: 0 12px; border: 0; border-radius: var(--r);
+      background: var(--bc-accent); font-size: 13px; font-weight: 400; text-align: left; }
+    .review-bar:active { background: #F4EE87; }
     .composer-row { display: flex; align-items: flex-end; gap: 6px; }
     .send-input { flex: 1; min-width: 0; min-height: 48px; max-height: 132px; box-sizing: border-box; resize: none;
       padding: 13px 16px; border: 0; border-radius: var(--r); background: var(--sc-2nd);
@@ -2334,9 +2418,10 @@ function injectStyles(): void {
     .sheet-head { flex: 0 0 auto; display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; align-items: start;
       padding: 12px 4px 4px; }
     .sheet-titles { text-align: center; padding-top: 8px; min-width: 0; }
-    .sheet-title { margin: 0; font-size: 17px; font-weight: 400; letter-spacing: -0.17px; overflow-wrap: anywhere; }
+    .sheet-title { margin: 0; font-size: 17px; font-weight: 400; letter-spacing: -0.17px; overflow-wrap: anywhere;
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
     .sheet-sub { font-size: 13px; font-weight: 400; color: var(--tc-2nd); }
-    .sheet-desc { margin-top: 2px; font-size: 15px; color: var(--tc-2nd); }
+    .sheet-desc { margin-top: 2px; font-size: 15px; color: var(--tc-2nd); overflow-wrap: anywhere; }
     .sheet-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 20px;
       padding: 12px var(--m) calc(16px + env(safe-area-inset-bottom, 0px)); }
     .prompt .sheet-body { gap: 12px; }
@@ -2370,11 +2455,12 @@ function injectStyles(): void {
     .btn-note { flex-basis: 100%; font: 400 12px/1.4 var(--mono); letter-spacing: 0; color: var(--tc-2nd);
       overflow-wrap: anywhere; }
 
-    /* ── Toast: white, shadow, 3 s (the Figma's confirmation toast) ──────── */
+    /* ── Toast: white, shadow, 3 s (the Figma's confirmation toast). It takes
+       no tap: for those 3 s it lies over the bar that reopens a prompt. ──── */
     .toast { position: fixed; left: 50%; top: calc(56px + env(safe-area-inset-top, 0px)); transform: translateX(-50%);
       z-index: 40; width: max-content; max-width: calc(100vw - 32px); box-sizing: border-box; padding: 12px 16px;
       font-size: 15px; font-weight: 400; line-height: 1.4; text-align: center; background: var(--bc-1st);
-      border-radius: var(--r); box-shadow: var(--shadow); }
+      border-radius: var(--r); box-shadow: var(--shadow); pointer-events: none; }
   `
   const style = document.createElement('style')
   style.textContent = css

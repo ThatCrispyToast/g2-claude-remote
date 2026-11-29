@@ -7,7 +7,9 @@
 // costs about 200 ms on the glasses (90 of them fixed) and a rebuild blanks
 // every image, so the status, which changes most, has an image of its own,
 // and the mark rides with the settings, which change least. A fitted settings
-// box leaves the status box room to cross into the first image.
+// box (a list's or a menu's hints) leaves the status box room to start in the
+// first image, and its text is then there: stripParts names the image the
+// status text starts in, which is the one to send first.
 
 export const STRIP_IMG_W = 288 // an image container's maximum width
 export const STRIP_IMG_H = 38
@@ -45,9 +47,10 @@ const STROKE = 6.5
 const LEAN = 0.22 // horizontal shift per px of height
 const LOGO_W = 50 + Math.ceil(LEAN * LOGO_H)
 const LOGO_BOX_W = LOGO_PAD + LOGO_W + LOGO_PAD
-// The settings box, after the mark, fills the rest of the first image.
+// The settings box, after the mark, fills the rest of the first image but
+// for the gap after it, so the status box has the whole of the second.
 const SETTINGS_X = LOGO_BOX_W + BOX_GAP
-const SETTINGS_W = STRIP_PARTS[0].w - SETTINGS_X
+const SETTINGS_W = STRIP_PARTS[0].w - SETTINGS_X - BOX_GAP
 
 type Ctx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
 
@@ -130,13 +133,20 @@ function context(canvas: OffscreenCanvas | HTMLCanvasElement): Ctx {
   return ctx
 }
 
+/** The strip as its images: their raw greys, by STRIP_PARTS index, and
+ *  `lead`, the image the status text starts in. */
+export interface StripImages {
+  greys: Uint8Array[]
+  lead: number
+}
+
 /** The whole strip, drawn once and cut into the STRIP_PARTS images' raw
  *  greys, one byte per pixel. Raw rather than PNG: the asynchronous PNG
  *  encode stalled image updates for up to 4 s on the phone, where reading the
  *  pixels back takes milliseconds. Drawn as: the mark's box, the `settings`
  *  box, which fills its image unless fitted to its text, and the `status` box
  *  (both lines left-aligned) after it. */
-export async function stripParts(status: StripLines, settings: StripLines, fitSettings = false, brightness = 1): Promise<Uint8Array[]> {
+export async function stripParts(status: StripLines, settings: StripLines, fitSettings = false, brightness = 1): Promise<StripImages> {
   const full = canvasOf(STRIP_W, STRIP_IMG_H)
   const ctx = context(full)
   ctx.fillStyle = '#000'
@@ -176,7 +186,10 @@ export async function stripParts(status: StripLines, settings: StripLines, fitSe
   }
   t.putImageData(text, 0, 0)
   ctx.drawImage(layer, 0, 0)
-  return STRIP_PARTS.map((p) => grey(ctx, p.x, p.w, brightness))
+  return {
+    greys: STRIP_PARTS.map((p) => grey(ctx, p.x, p.w, brightness)),
+    lead: statusX + BOX_PAD < STRIP_PARTS[1].x ? 0 : 1,
+  }
 }
 
 export const NOTICE_H = 30

@@ -2,7 +2,7 @@
 
 A bridge token is a passphrase — a handful of short words joined by hyphens
 (``coral-anvil-mango-scoop-visor``) — so it can be read off the startup banner
-and typed into the panel's Settings card by hand without error. Contrast the
+and typed into the panel's Settings screen by hand without error. Contrast the
 old 32-character random ``secrets.token_urlsafe`` blob. See
 ``bridge._generate_passphrase``.
 

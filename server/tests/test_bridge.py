@@ -81,6 +81,44 @@ class BridgeTests(unittest.TestCase):
             self.request("events")
         self.assertEqual(self.rc.get_session.call_count, 3)
 
+    def test_a_list_is_as_fresh_as_its_asking_and_no_fresher_than_what_followed(self):
+        self.rc.list_events.return_value = []
+        listed = {"data": [{"id": "test", "status": "active", "connection_status": "connected"}]}
+        clock = [1000.0]
+
+        def slow_list(**_):
+            clock[0] += bridge.ACTIVE_FRESH_S - 1  # the list takes this long to come back
+            return listed
+
+        def get(path):
+            conn = http.client.HTTPConnection(*self.httpd.server_address, timeout=2)
+            conn.request("GET", path)
+            conn.getresponse().read()
+            conn.close()
+
+        self.rc.list_sessions.side_effect = slow_list
+        with patch.object(bridge.time, "monotonic", side_effect=lambda: clock[0]):
+            get("/api/sessions")
+            clock[0] += 2  # past the window since it was asked for, inside it since it answered
+            self.request("events")
+        self.assertEqual(self.rc.get_session.call_count, 1)
+
+        # A session the bridge archives, or sees inactive, is looked at again.
+        self.rc.list_sessions.side_effect = None
+        self.rc.list_sessions.return_value = listed
+        get("/api/sessions")
+        self.assertEqual(self.request("archive", {})[0], 200)
+        looks = self.rc.get_session.call_count
+        self.request("events")
+        self.assertEqual(self.rc.get_session.call_count, looks + 1)
+        get("/api/sessions")
+        self.rc.get_session.return_value = {"status": "archived", "connection_status": "disconnected"}
+        self.assertEqual(self.request("send", {"text": "Go on"})[0], 409)
+        self.assertEqual(self.request("events")[0], 409)
+        get("/api/sessions")
+        self.assertIn(b"session not active", self.request("stream")[2])
+        self.assertEqual(self.request("events")[0], 409)
+
     def test_context_and_plan_shortcuts_use_only_the_named_control(self):
         self.rc.get_context_usage.return_value = {"totalTokens": 4, "maxTokens": 20, "percentage": 20,
                                                    "categories": [{"name": "Messages", "tokens": 4}]}

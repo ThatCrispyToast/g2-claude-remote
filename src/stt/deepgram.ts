@@ -165,7 +165,7 @@ export class LiveCaptioner {
       smart_format: 'true',
       punctuate: 'true',
     })
-    // Read live so a language saved in the Settings card applies to the next
+    // Read live so a language saved in the Settings screen applies to the next
     // dictation (and to reconnects) without a reload.
     const language = currentSttLanguage()
     if (language) qs.set('language', language)

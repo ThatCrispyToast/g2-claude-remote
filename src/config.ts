@@ -297,6 +297,14 @@ function parseAsideQuestions(raw: unknown): string[] {
 }
 export const ASIDE_QUESTIONS: string[] = parseAsideQuestions(env.VITE_ASIDE_QUESTIONS)
 
+/** A prompt takes no tap until it has been in front of its reader this long:
+ *  a tap already on its way to whatever the prompt covered would answer it
+ *  unread. On the glasses, from when its list is on the glass (promptTapOk);
+ *  on the panel, from when its sheet comes up — and for as long after the
+ *  sheet has gone, what it covered takes none: a second tap meant for the
+ *  prompt would act there. */
+export const PROMPT_TAP_GUARD_MS = 900
+
 /** Local shortcuts to session information. Neither posts a user message. */
 export const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'context', label: 'Context usage' },

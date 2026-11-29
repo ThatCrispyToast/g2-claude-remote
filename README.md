@@ -58,8 +58,9 @@ uvx --from "claude-remote-bridge[local-stt] @ git+https://github.com/ThatCrispyT
 - **Long press** on session output to start dictating. Tap to review, long press
   to add more words, then tap the confirmation to send.
 - Open **Settings** in the last row of the session list to set an idle timeout,
-  calibrate tilt-to-wake, or show a notification on the blank screen. Longer
-  session lists have **Next page** and **Previous page** controls.
+  calibrate tilt-to-wake, or show a notification on the blank screen. The
+  phone's Settings screen has the same options. Longer session lists have
+  **Next page** and **Previous page** controls.
 - **Prompts** list Allow and Deny, or a question's options. Details shows the
   whole command or question before you answer. A pick-any question marks each
   option you tap. Submit sends the selection. Type an Other answer on the phone

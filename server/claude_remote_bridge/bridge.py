@@ -73,7 +73,7 @@ Tailscale IP) and the bearer token. With no token configured anywhere it
 GENERATES one — a short word passphrase like ``coral-anvil-mango-scoop-visor``
 (see ``wordlist``), made to be typed by hand, not a random blob — and persists
 it to ``~/.config/claude-remote/bridge-token``, so the pairing flow is: run the
-command, then copy one URL + the token into the app panel's Settings card.
+command, then copy one URL + the token into the app panel's Settings screen.
 ``--open`` disables auth (dev only).
 
 Config precedence (highest wins): CLI flags → ``RC_BRIDGE_*`` env vars →
@@ -605,12 +605,13 @@ class _Handler(BaseHTTPRequestHandler):
         """Fetch the session and refuse (409) if it is not active+connected."""
         s = self.rc.get_session(sid)
         if not is_active(s):
+            self.server.seen_active.pop(sid, None)  # type: ignore[attr-defined]
             raise SessionInactive(sid)
         return s
 
     def _require_active_to_read(self, sid: str) -> None:
         """_require_active for a read, answered by the last session list when
-        it is fresh."""
+        it is fresh, and nothing since has shown the session gone."""
         seen = self.server.seen_active.get(sid)  # type: ignore[attr-defined]
         if seen is None or time.monotonic() - seen >= ACTIVE_FRESH_S:
             self._require_active(sid)
@@ -861,6 +862,7 @@ class _Handler(BaseHTTPRequestHandler):
                 # only requires that the session currently be active.
                 self._require_active(m["sid"])
                 self.rc.archive_session(m["sid"])
+                self.server.seen_active.pop(m["sid"], None)  # type: ignore[attr-defined]
                 return self._json({"ok": True})
             m = _R_READ.match(path)
             if m:
@@ -885,14 +887,14 @@ class _Handler(BaseHTTPRequestHandler):
         sessions, archived ones included."""
         out: list[dict] = []
         cursor = None
+        asked = time.monotonic()  # the list is no fresher than when it was asked for
         for _ in range(LIST_MAX_PAGES):
             page = self.rc.list_sessions(statuses="active", limit=LIST_PAGE, cursor=cursor)
             out += [s for s in page.get("data") or [] if is_active(s)]
             cursor = page.get("next_cursor")
             if not cursor:
                 break
-        now = time.monotonic()
-        self.server.seen_active = {s["id"]: now for s in out}  # type: ignore[attr-defined]
+        self.server.seen_active = {s["id"]: asked for s in out}  # type: ignore[attr-defined]
         return out
 
     def _history(self, sid: str, limit: int, before: Optional[str] = None) -> tuple[list[Event], Optional[int]]:
@@ -1006,6 +1008,7 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             return self._error(exc)
         if not is_active(s):
+            self.server.seen_active.pop(sid, None)  # type: ignore[attr-defined]
             self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -1077,7 +1080,7 @@ def _token_store() -> Path:
 
 # A generated token is a passphrase — this many words from wordlist.WORDS,
 # hyphen-joined — not a random base64 blob, because the end user reads it off
-# the startup banner and types it into the panel's Settings card by hand. Five
+# the startup banner and types it into the panel's Settings screen by hand. Five
 # words over the 1295-word EFF short list is ~52 bits: comfortably past
 # brute-forcing a LAN/tailnet bridge (which does no rate-limiting) yet short
 # and unambiguous to type. Override the count with RC_BRIDGE_TOKEN_WORDS;
@@ -1193,7 +1196,7 @@ def serve(token_note: str) -> None:
     print(f"Claude Remote bridge v{__version__}  —  listening on {HOST}:{PORT}   (Ctrl-C to stop)")
     print(f"  {_login_line()}")
     print()
-    print("  In the Claude Remote app, open the panel's Settings card and enter:")
+    print("  In the Claude Remote app, open the panel's Settings screen and enter:")
     rows = _reachable_urls(PORT) if HOST in ("0.0.0.0", "::", "") else [("bound", f"http://{HOST}:{PORT}")]
     for label, url in rows:
         print(f"    Bridge URL ({label + ')':<11} {url}")

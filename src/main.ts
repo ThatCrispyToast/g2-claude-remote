@@ -14,7 +14,7 @@
 import { ImuReportPace, OsEventTypeList, waitForEvenAppBridge } from '@evenrealities/even_hub_sdk'
 import type { EvenAppBridge, EvenHubEvent } from '@evenrealities/even_hub_sdk'
 
-import { APP_TITLE, APP_TITLE_SHORT, HISTORY_WINDOW_BYTES, LIVE_BODY_BYTES, LIVE_BODY_BYTES_STRIP, LIVE_BODY_ROWS, POLL_MS, SETTINGS_KEY, isSlashInput, currentBridge, isBridgeConfigured, BLANK_AFTER_CHOICES, displaySettings, saveDisplaySettings, type DisplaySettings, type HeadReading } from './config'
+import { APP_TITLE, APP_TITLE_SHORT, HISTORY_WINDOW_BYTES, LIVE_BODY_BYTES, LIVE_BODY_BYTES_STRIP, LIVE_BODY_ROWS, POLL_MS, PROMPT_TAP_GUARD_MS, SETTINGS_KEY, isSlashInput, currentBridge, isBridgeConfigured, BLANK_AFTER_CHOICES, displaySettings, saveDisplaySettings, type DisplaySettings, type HeadReading } from './config'
 import { markNoticeSeen, unseenNotices, type Notice } from './notices'
 import { GlassesDisplay, HUD, MAX_LIST_ITEMS, bodyRows, clampBytes, clip, fitsStripRow, hudSafe, listItemText, liveTail, stripRows, type Layout, type ListLayout } from './glasses'
 import { HttpBridgeClient } from './rc/client'
@@ -53,6 +53,13 @@ import {
 import { VoiceDictation, type VoiceStatus } from './input/voice'
 import { currentSttSource, setBridgeDictation } from './config'
 import { Panel, type AsideView } from './ui'
+
+/** A session and its newest history: what an open needs. */
+type Loaded = [ActiveSession, HistoryPage]
+/** The session the list highlight rests on, fetched ahead of a tap: `got` once
+ *  `data` has arrived. `at` is wall-clock time, which runs on while the phone
+ *  sleeps, as the session does. */
+type Preload = { sid: string; at: number; data: Promise<Loaded>; got?: Loaded }
 
 type State =
   | 'boot'
@@ -93,13 +100,13 @@ const HEADER_CHARS = 56
 const CTX_WARN_PCT = 50
 // Side-question exchanges kept per session and sent with a follow-up.
 const ASIDE_HISTORY = 4
-// A prompt's list takes no tap until it has been on the glass this long. The
-// app switches screens the moment an event arrives, but the glass repaints a
-// BLE round trip later and the wearer needs a beat to see it: a tap already on
-// its way (meant as "menu" on the live view, the second of two on a list row,
-// a second Allow as the next prompt slides in) would land on row 0 of a prompt
-// nobody had read yet, which is Allow. See promptTapOk().
-const PROMPT_TAP_GUARD_MS = 900
+// A prompt's list takes no tap until it has been on the glass for
+// PROMPT_TAP_GUARD_MS. The app switches screens the moment an event arrives,
+// but the glass repaints a BLE round trip later and the wearer needs a beat to
+// see it: a tap already on its way (meant as "menu" on the live view, the
+// second of two on a list row, a second Allow as the next prompt slides in)
+// would land on row 0 of a prompt nobody had read yet, which is Allow. See
+// promptTapOk().
 // The rows a permission's / a question's header strip may take.
 const PERMISSION_HEADER_ROWS = 2
 const QUESTION_HEADER_ROWS = 3
@@ -153,9 +160,9 @@ export class App {
   // The session screen is up, as the list knew the session, while its
   // history loads: no sid, no stream, and only a double tap does anything.
   private opening = false
-  // The session the list highlight rests on, fetched ahead of a tap; taken by
-  // openSession while fresh, and the stream catches up from it.
-  private preload: { sid: string; at: number; data: Promise<[ActiveSession, HistoryPage]> } | null = null
+  // The highlighted list row's preload, taken by openSession while fresh; the
+  // stream catches up from it.
+  private preload: Preload | null = null
   private preloadTimer: ReturnType<typeof setTimeout> | null = null
   private readonly log = new EventLog()
   private lastSeq = 0
@@ -382,17 +389,21 @@ export class App {
         saveDisplaySettings(patch)
         void this.persistSettings()
         this.syncImu()
+        this.wake() // the display is being set: show it
         this.render()
         this.panel.refreshDisplaySettings()
       },
       onCalibrateTilt: () => {
-        if (!this.glasses || this.glasses.unavailable) {
-          this.panel.setToast('Connect the glasses to set up head tilt.')
-          this.panel.refreshDisplaySettings()
-          return
+        // Only from the list and its settings, where setup returns to. From an
+        // error or a notice it would replace a screen the wearer can't reopen.
+        if (!this.glasses || this.glasses.unavailable) this.panel.setToast('Connect the glasses to set up head tilt.')
+        else if (!TILT_SETUP_FROM.has(this.state)) this.panel.setToast('Head tilt is set up while the glasses show the session list.')
+        else {
+          this.panel.setToast('Continue on the glasses: hold your head in its normal position, then tap.', 5000)
+          this.wake() // a blank screen would hide the setup
+          this.startCalibration()
         }
-        this.panel.setToast('Continue on the glasses: hold your head in its normal position, then tap.', 5000)
-        this.startCalibration()
+        this.panel.refreshDisplaySettings() // the switch shows what is saved, not the tap
       },
       onDismissNotice: (id) => this.dismissNotice(id),
       onExit: () => void this.exit(),
@@ -537,6 +548,7 @@ export class App {
     const { url, token } = currentBridge()
     this.origin = url
     this.rc = new HttpBridgeClient(url, token)
+    this.preload = null // it was the last bridge's
   }
 
   /** A release notice was acknowledged (panel × or glasses tap): record it
@@ -727,26 +739,24 @@ export class App {
     this.resetSessionExtras()
     // Onto the session screen straight away, so the glasses' rebuild and strip
     // images overlap the bridge's reply instead of following it; the history
-    // then fills the body in place.
+    // then fills the body in place. Not when a preload has the session here
+    // already: that opens below in one rebuild, transcript and all.
     const listed = this.sessions.find((s) => s.id === sid)
-    const preloaded = this.takePreload(sid)
+    const loaded = this.loadSession(sid, listed)
     this.opening = false
-    if (listed && this.glasses && !this.glasses.unavailable) {
+    if (loaded instanceof Promise && listed && this.glasses && !this.glasses.unavailable) {
       this.session = listed
       this.opening = true
       this.go('session')
     }
     try {
       // Together: the session (409s if not active) and its history — the NEWEST
-      // events, oldest→newest, reaching back to some conversation. Preloaded
-      // if the list highlight rested on it; a failed preload is fetched again.
-      const load = () => Promise.all([this.rc.getSession(sid), this.rc.getHistoryPage(sid)])
-      const [session, history] = await (preloaded ? preloaded.catch(load) : load())
+      // events, oldest→newest, reaching back to some conversation.
+      const [session, history] = await loaded
       // Overtaken while the bridge answered — a second tap, another row, Back.
       // The newer open (or the list) owns the log, the stream and the screen;
       // carrying on would pour this session's events into them.
       if (run !== this.openSeq) return
-      this.opening = false
       this.sid = sid
       this.session = session
       this.recentHistory = { ...history, events: history.events.slice() }
@@ -768,14 +778,19 @@ export class App {
       }
       this.openStream()
       this.markRead()
+      // Still "opening" until here, so a prompt found above waited (armPrompt)
+      // and go() presents it, as when the session opened from the list.
+      this.opening = false
       this.go('session')
     } catch (e) {
       if (run !== this.openSeq) return
-      this.opening = false
       if (e instanceof BridgeError && e.isInactive) {
+        // Still "opening" while the list is refreshed: there is no session
+        // under this screen for a tap to act on. backToList() ends it.
         this.panel.setToast('That session is no longer active.')
         await this.leaveInactive()
       } else {
+        this.opening = false
         // Non-inactive failure (network/500): drop the half-open session identity
         // so the list doesn't keep showing this session as "open". A bridge that
         // couldn't be reached is retried by the poll (see pollOnce).
@@ -790,28 +805,55 @@ export class App {
     }
   }
 
+  /** What an open needs: a preload that has arrived, as it is, else a
+   *  promise of it from the bridge.
+   *  - What a session waits on is read now, never taken from a preload: a
+   *    prompt answered elsewhere since would come up to be answered again. So
+   *    a session that is blocked, by the preload or by the list, is read here.
+   *  - Otherwise an arrived preload serves. It can be PRELOAD_FRESH_MS old,
+   *    which the stream makes up for. The session object kept is the list's,
+   *    which a poll has usually refreshed since.
+   *  - A preload still on its way may be stuck behind a network drop, where
+   *    the tap would wait out its timeout. A second read runs beside it, and
+   *    the first to answer serves. */
+  private loadSession(sid: string, listed?: ActiveSession): Loaded | Promise<Loaded> {
+    const read = (): Promise<Loaded> => Promise.all([this.rc.getSession(sid), this.rc.getHistoryPage(sid)])
+    const blocked = (s?: ActiveSession) => s?.workerStatus === 'requires_action'
+    const preload = this.takePreload(sid)
+    if (!preload || blocked(listed)) return read()
+    if (preload.got) return blocked(preload.got[0]) ? read() : [listed ?? preload.got[0], preload.got[1]]
+    const now = read()
+    return firstOf(preload.data.then((got) => (blocked(got[0]) ? now : got)), now)
+  }
+
   /** Fetch the highlighted list row's session once the highlight rests on it,
-   *  so a tap opens it without waiting on the bridge. One at a time, kept
-   *  PRELOAD_FRESH_MS; with glasses only, where the highlight means something. */
+   *  so a tap opens it without waiting on the bridge. One is kept, for
+   *  PRELOAD_FRESH_MS; with glasses only, where the highlight means something,
+   *  and only while the list is lit and in front (a tap on a blank screen only
+   *  wakes it, and wake() preloads again). Not a blocked session's: what it
+   *  waits on is read at the open (loadSession). */
   private schedulePreload(): void {
     if (this.preloadTimer) clearTimeout(this.preloadTimer)
     this.preloadTimer = null
     if (this.state !== 'list' || !this.glasses || this.glasses.unavailable) return
     this.preloadTimer = setTimeout(() => {
       this.preloadTimer = null
+      if (!this.foreground || this.blanked) return
       const sid = this.state === 'list' ? this.sessionRows()[this.listSelectIndex]?.sid : undefined
-      if (!sid || (this.preload?.sid === sid && performance.now() - this.preload.at < PRELOAD_FRESH_MS)) return
-      const data = Promise.all([this.rc.getSession(sid), this.rc.getHistoryPage(sid)])
-      data.catch(() => {}) // unused if it fails: the open fetches again
-      this.preload = { sid, at: performance.now(), data }
+      if (!sid || this.sessions.find((s) => s.id === sid)?.workerStatus === 'requires_action') return
+      if (this.preload?.sid === sid && isFresh(this.preload)) return
+      const preload: Preload = { sid, at: Date.now(), data: Promise.all([this.rc.getSession(sid), this.rc.getHistoryPage(sid)]) }
+      this.preload = preload
+      // A failed one stays empty (the open reads for itself) and is tried again when stale.
+      preload.data.then((got) => { preload.got = got }, () => {})
     }, PRELOAD_DWELL_MS)
   }
 
   /** The preload for `sid` if it is fresh; either way, the preload is spent. */
-  private takePreload(sid: string): Promise<[ActiveSession, HistoryPage]> | null {
+  private takePreload(sid: string): Preload | null {
     const p = this.preload
     this.preload = null
-    return p && p.sid === sid && performance.now() - p.at < PRELOAD_FRESH_MS ? p.data : null
+    return p && p.sid === sid && isFresh(p) ? p : null
   }
 
   /** Clear the open session's unread mark: it is being read, here, as it would
@@ -1307,7 +1349,7 @@ export class App {
       this.resetPicks()
       this.panel.setPermission(ev.permissionRequest)
     }
-    if (this.state === 'session' && this.histMode === 'live') {
+    if (this.state === 'session' && !this.opening && this.histMode === 'live') {
       this.presentPrompt()
     } else {
       this.promptDeferred = true
@@ -2377,6 +2419,9 @@ export class App {
     this.listSelectIndex = 0
     this.go('settings')
     this.syncImu()
+    // Every change made on the glasses comes back through here, and so does a
+    // setup that was cancelled: the phone's Settings shows what is saved now.
+    this.panel.refreshDisplaySettings()
   }
 
   private fireSettings(): void {
@@ -2428,7 +2473,6 @@ export class App {
             : { notifyDone: item.value === 'on' }
       saveDisplaySettings(patch)
       void this.persistSettings()
-      this.panel.refreshDisplaySettings()
     }
     this.openSettings()
   }
@@ -2481,7 +2525,6 @@ export class App {
     }
     saveDisplaySettings({ lookCal: { rest, read: v }, lookWake: true })
     void this.persistSettings()
-    this.panel.refreshDisplaySettings()
     this.headUp = true // the head is in the waking position right now
     this.openSettings()
   }
@@ -2564,6 +2607,7 @@ export class App {
     this.blanked = false
     this.notice = null
     this.render()
+    this.schedulePreload() // none was made behind the blank screen
   }
 
   /** A session finished its turn or waits on a prompt. On a blank screen,
@@ -2931,7 +2975,9 @@ ${HUD.ELL} (reply continues)`
     const tag = this.sessionTag()
     if (this.glasses?.imageStrips) {
       const title = s?.title ?? 'session'
-      const dictate = this.voice?.available ? `long dictate ${HUD.SEP} ` : ''
+      // A waiting prompt's "! needs you" leaves no room for the dictate hint:
+      // the status box is one image wide, and "dbl list" must stay in it.
+      const dictate = !attn && this.voice?.available ? `long dictate ${HUD.SEP} ` : ''
       const settings = this.stripSettings()
       if (this.histMode === 'history') {
         return {
@@ -3177,6 +3223,8 @@ ${HUD.ELL} (reply continues)`
 // ── display settings ───────────────────────────────────────────────────────
 type SettingKind = 'blank' | 'lookWake' | 'notify'
 const SETTING_TITLE: Record<SettingKind, string> = { blank: 'Blank after', lookWake: 'Wake on head tilt', notify: 'Session notifications' }
+/** The screens head tilt setup can start from when the phone asks for it. */
+const TILT_SETUP_FROM = new Set<State>(['list', 'settings', 'settingPick', 'calibrate'])
 const SESSIONS_PER_PAGE = MAX_LIST_ITEMS - 3
 const SETTINGS_ROW = `${HUD.SYS} Settings`
 /** Gestures: input that resets the idle clock and wakes a blank screen. */
@@ -3374,6 +3422,20 @@ function findPendingControls(events: RcEvent[]): RcEvent[] {
     else if (!ev.parentToolUseId && (ev.type === 'result' || ev.type === 'conversation_reset')) pending.clear()
   }
   return [...pending.values()]
+}
+/** Whether a preload is recent enough to serve. One from the future is not:
+ *  the clock was set back, and its age is anyone's guess. */
+function isFresh(p: Preload): boolean {
+  const age = Date.now() - p.at
+  return age >= 0 && age < PRELOAD_FRESH_MS
+}
+/** The first of two reads to answer. The second is the one made for the
+ *  asker: its failure ends the wait, the first's alone does not. */
+function firstOf<T>(a: Promise<T>, b: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    a.then(resolve, () => {})
+    b.then(resolve, reject)
+  })
 }
 /** The input fields that say what a tool call is, most telling first. */
 const INPUT_KEYS = ['command', 'file_path', 'path', 'notebook_path', 'pattern', 'url', 'plan', 'description', 'prompt', 'query']
