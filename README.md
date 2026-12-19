@@ -112,5 +112,8 @@ app, clone it next to this repo and use `npm run bridge:uv`.
 
 ## License
 
-[MIT](LICENSE). Not affiliated with Anthropic or Even Realities. The
-reverse-engineered Remote Control API may change without notice.
+[MITNC-1.0](LICENSE) (MIT + NO CLAUDE). Outside contributions merged
+before 2026-12-19 were made under the [MIT License](LICENSE-MIT), and that code
+remains available under it.
+Not affiliated with Anthropic or Even Realities. The reverse-engineered Remote
+Control API may change without notice.
