@@ -361,7 +361,7 @@ export class GlassesDisplay {
 
   // ── text ───────────────────────────────────────────────────────────────
   private async applyText(raw: string): Promise<void> {
-    const content = clampBytes(raw, BODY_BYTE_CAP, 'head')
+    const content = clampBytes(hudSafe(raw), BODY_BYTE_CAP, 'head')
     if (this.kind !== 'text') {
       if (!(await this.rebuild({ containerTotalNum: 1, textObject: [textBox(BODY_ID, 'display', content, full())] }))) return
       this.kind = 'text'
@@ -376,7 +376,7 @@ export class GlassesDisplay {
   private async applyList(layout: ListLayout): Promise<void> {
     const { items, rows, sig: itemsSig } = listPlan(layout)
     const stripH = STRIP_H + (rows - 1) * LINE_H
-    const hdr = layout.header.slice(0, 200)
+    const hdr = hudSafe(layout.header).slice(0, 200)
 
     if (this.kind !== 'list' || itemsSig !== this.curItemsSig) {
       // Items can't be mutated in place — (re)build the whole page.
@@ -426,15 +426,15 @@ export class GlassesDisplay {
 
   // ── scroll (fixed header + firmware-scrolled body + fixed footer) ───────
   private async applyScroll(header: string, body: string, footer: string): Promise<void> {
-    const hdr = header.slice(0, 200)
-    const ftr = footer.slice(0, 200)
+    const hdr = hudSafe(header).slice(0, 200)
+    const ftr = hudSafe(footer).slice(0, 200)
+    const b = clampBytes(hudSafe(body), BODY_BYTE_CAP, 'tail')
 
     if (this.kind !== 'scroll') {
       // First build of a scroll page uses the rebuild cap (1000) for the body.
       // Three bands: a thin header strip, the FRAMED (bordered) scroll body that
       // owns the whole middle, and a thin footer strip. The body's frame is what
       // sets it apart from the header/footer so the regions never run together.
-      const b = clampBytes(body, BODY_BYTE_CAP, 'tail')
       const ok = await this.rebuild({
         containerTotalNum: 3,
         textObject: [
@@ -457,7 +457,6 @@ export class GlassesDisplay {
     if (hdr !== this.curHeader) {
       if (await this.upgrade(HDR_ID, 'hdr', hdr)) this.curHeader = hdr
     }
-    const b = clampBytes(body, BODY_BYTE_CAP, 'tail')
     if (b !== this.curBody) {
       if (await this.upgrade(BODY_ID, 'body', b)) this.curBody = b
     }
@@ -468,8 +467,8 @@ export class GlassesDisplay {
 
   // ── strip (image strip + firmware-scrolled body) ───────────────────────
   private async applyStrip(layout: StripLayout): Promise<void> {
-    const b = clampBytes(layout.body, BODY_BYTE_CAP, 'tail')
-    const footer = layout.footer?.slice(0, 200)
+    const b = clampBytes(hudSafe(layout.body), BODY_BYTE_CAP, 'tail')
+    const footer = layout.footer === undefined ? undefined : hudSafe(layout.footer).slice(0, 200)
     const withFooter = footer !== undefined
     if (this.kind !== 'strip' || withFooter !== this.curHasFooter) {
       // Image containers are created empty and filled by updateImageRawData.
@@ -697,7 +696,7 @@ function listPlan(layout: ListLayout): { items: string[]; rows: number; sig: str
 
 /** The item name the native list can store and echo back with a tap. */
 export function listItemText(label: string): string {
-  return clampBytes(label.replace(/\s+/g, ' '), MAX_ITEM_BYTES, 'head')
+  return clampBytes(hudSafe(label).replace(/\s+/g, ' '), MAX_ITEM_BYTES, 'head')
 }
 
 // ─── container geometry helpers ──────────────────────────────────────────────
@@ -792,18 +791,34 @@ export function liveTail(text: string, tailChars = LIVE_BODY_BYTES): string {
   return `${HUD.ELL}${clean.slice(clean.length - tailChars)}`
 }
 
-/** Fold typography the firmware font can't draw into plain ASCII. The font has
- *  no emoji or dingbats and silently drops unknown glyphs, so text authored for
- *  the panel (release notices) must be folded — em/en dashes, curly quotes,
- *  ellipsis — before it goes on glass. So must a backtick: the font has no
- *  glyph for it either (measured), and a command shown without its backticks
- *  reads as a different command. HUD-set glyphs pass through untouched. */
+/** What the firmware font lacks, and what stands in for it. A glyph it has no
+ *  entry for is dropped without a trace, so a command's backticks went missing
+ *  from its permission prompt and left a different command; a `✓` or `⚠`
+ *  took its meaning with it. Backtick, U+2011, `µ` and the marks below draw
+ *  nothing in the simulator (0.9.5, 2026-12-21). It does draw dashes, curly
+ *  quotes and `…`, which older notes on the font call missing: ASCII is right
+ *  on both. */
+const FOLDS: [RegExp, string][] = [
+  [/[‐‑‒–—―]/g, '-'],
+  [/[‘’`]/g, "'"],
+  [/[“”]/g, '"'],
+  [/…/g, '...'],
+  [/[\u00a0\u2009\u202f]/g, ' '],
+  [/[µμ]/g, 'u'],
+  [/[✓✔✅☑]/g, '√'],
+  [/[✗✘✕✖❌]/g, 'x'],
+  [/⚠/g, '!'],
+  [/[▸►‣➜➤]/g, '▶'],
+  [/[◦▪]/g, '·'],
+  [/[\ufe0e\ufe0f\u200b]/g, ''],
+]
+
+/** Fold `s` into glyphs the firmware font has. Everything written to a text
+ *  container or a list goes through it here, on its way out; fold earlier only
+ *  where the text is measured, or compared with what is on the glass. (The
+ *  image strip is drawn with a real font and needs none of this.) */
 export function hudSafe(s: string): string {
-  return s
-    .replace(/[—–]/g, '-')
-    .replace(/[‘’`]/g, "'")
-    .replace(/[“”]/g, '"')
-    .replace(/…/g, '...')
+  return FOLDS.reduce((t, [from, to]) => t.replace(from, to), s)
 }
 
 // ─── Firmware font metrics ───────────────────────────────────────────────────

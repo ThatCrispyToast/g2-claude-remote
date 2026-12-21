@@ -37,7 +37,7 @@ import type {
   WorkerState,
 } from './rc/types'
 import { EventLog } from './events/log'
-import { cleanProse, isQuestionRequest, modelShort, modeShort, settlesPrompt, rateLimitLabel } from './events/format'
+import { cleanProse, isQuestionRequest, modelShort, modeShort, settlesPrompt, rateLimitLabel, toolLabel } from './events/format'
 import {
   ASIDE_DICTATE,
   asideItems,
@@ -115,6 +115,8 @@ const QUESTION_HEADER_ROWS = 3
 const DETAIL_BYTES = 900
 // How long a failed action stays in the session footer.
 const HUD_NOTE_MS = 7000
+/** What the Compose menu's strip says between the two taps that archive. */
+const ARCHIVE_CONFIRM = 'Tap again to archive'
 
 /** Race a bridge RPC against a timeout so a slow or unimplemented native method
  *  can never stall boot or a settings save; resolves to `fallback` on timeout. */
@@ -258,6 +260,9 @@ export class App {
   // without sending (the Compose menu for a canned send, the session view for a
   // dictation — its mic is already closed by then). See confirmSend().
   private pendingSend: { text: string; back: 'compose' | 'session' } | null = null
+  // The last message from the glasses that did not get through, per session:
+  // Compose leads with it, so a dictation isn't lost to a dropped connection.
+  private readonly unsent = new Map<string, string>()
 
   // Blocking prompts (tool-permissions and questions). `prompts` is the FIFO of
   // UNRESOLVED blocking controls; `prompts[0]` is the ARMED one — published to
@@ -354,7 +359,9 @@ export class App {
         if (text === '/context' || text === '/usage') {
           this.panel.focusInfo()
           void this.loadInfo(text === '/usage' ? 'usage' : 'context')
-        } else void this.send(text)
+          return Promise.resolve(true)
+        }
+        return this.send(text)
       },
       onInterrupt: () => void this.interrupt(),
       onSetModel: (m) => void this.applyModel(m),
@@ -1088,13 +1095,15 @@ export class App {
   }
 
   // ── actions (shared by gestures and panel) ─────────────────────────────
-  private async send(text: string): Promise<void> {
+  /** Send `text` to the open session. False when it didn't go: the words are
+   *  then the caller's to keep. `failed` leads the glasses' note about it. */
+  private async send(text: string, failed = 'not sent'): Promise<boolean> {
     const t = text.trim()
-    if (!t || !this.sid) return
+    if (!t || !this.sid) return false
     if (isSlashInput(t)) {
       this.noteOnHud('Run slash commands in Claude on your phone')
       this.panel.setToast('Open in Claude to run that command.')
-      return
+      return false
     }
     try {
       await this.rc.send(this.sid, t)
@@ -1103,8 +1112,10 @@ export class App {
         this.clearHudNote() // a resend that went through un-says "not sent"
         if (this.state === 'session') this.render()
       }
+      return true
     } catch (e) {
-      this.onActionError(e, 'not sent')
+      this.onActionError(e, failed)
+      return false
     }
   }
 
@@ -1134,7 +1145,9 @@ export class App {
       await this.rc.setPermissionMode(this.sid, mode)
       this.panel.setToast(`Mode → ${mode}`)
     } catch (e) {
-      this.onActionError(e)
+      // A bridge refuses a mode it doesn't know: `auto`, before 0.9.0.
+      const old = e instanceof BridgeError && e.message.startsWith('mode must be one of')
+      this.onActionError(old ? new Error(`${mode} mode needs a newer bridge (uvx --refresh)`) : e)
     }
   }
 
@@ -1398,11 +1411,9 @@ export class App {
   private openPromptDetail(): void {
     const ev = this.permEvent
     if (!ev) return
-    const text = hudSafe(
-      isQuestionRequest(ev)
-        ? questionDetail(this.dialogQuestions, this.qIndex)
-        : inputDetail(ev.permissionRequest?.input ?? null),
-    )
+    const text = isQuestionRequest(ev)
+      ? questionDetail(this.dialogQuestions, this.qIndex)
+      : inputDetail(ev.permissionRequest?.toolName ?? '', ev.permissionRequest?.input ?? null)
     const head = clampBytes(text, DETAIL_BYTES, 'head')
     this.detailBody = head.length < text.length ? `${head}\n${HUD.ELL} (the rest is on the phone panel)` : head
     this.go('detail')
@@ -1662,7 +1673,7 @@ export class App {
   /** Show `msg` in the session footer for a few seconds (see `hudNote`). */
   private noteOnHud(msg: string): void {
     this.clearHudNote()
-    this.hudNote = clip(hudSafe(msg), 48, HUD.ELL)
+    this.hudNote = clip(msg, 48, HUD.ELL)
     this.hudNoteTimer = setTimeout(() => {
       this.clearHudNote()
       if (this.state === 'session') this.render()
@@ -1809,9 +1820,10 @@ export class App {
     const full = this.withPrefix(text)
     if (full) {
       // Consume this microphone run before a second gesture can finish it.
+      const sid = this.sid
       const sent = this.send(full)
       this.goLiveSession()
-      await sent
+      if (!(await sent)) this.panel.appendDraft(full, sid)
     } else this.go('session')
   }
 
@@ -1921,7 +1933,11 @@ export class App {
       this.go('session')
       return
     }
-    void this.send(p.text)
+    const sid = this.sid
+    if (sid && p.text.startsWith(this.unsent.get(sid) ?? '')) this.unsent.delete(sid) // this is it, going again
+    void this.send(p.text, 'not sent, tap to resend').then((sent) => {
+      if (!sent && sid && !isSlashInput(p.text)) this.unsent.set(sid, p.text)
+    })
     this.goLiveSession() // sent → watch it run
   }
 
@@ -2313,6 +2329,7 @@ export class App {
       // A set-aside (or otherwise deferred) blocking prompt leads the menu so the
       // wearer can reopen it. permEvent is set iff one is armed but not showing.
       pendingPrompt: this.permEvent ? this.pendingPromptLabel(this.permEvent) : null,
+      unsent: this.unsent.get(this.sid ?? ''),
       pinned: this.session?.pinned,
     })
   }
@@ -2325,7 +2342,11 @@ export class App {
   private fireCompose(): void {
     const action = this.composeItems[this.listSelectIndex]
     if (!action) return
+    if (action.kind !== 'archive') this.archiveArmed = false
     switch (action.kind) {
+      case 'resend':
+        this.confirmSend(action.text, 'session') // as after dictating it: a long press adds to it
+        break
       case 'prompt':
         this.presentPrompt() // reopen the set-aside question / permission screen
         break
@@ -2350,12 +2371,11 @@ export class App {
         this.go('session')
         break
       case 'archive':
-        // Two-tap confirm. Don't re-render (relabeling would rebuild the native
-        // list and reset the firmware highlight off the Archive row); the toast
-        // carries the prompt and the highlight stays put for the second tap.
+        // Two-tap confirm, asked for in the strip over the list. Relabelling the
+        // row would rebuild the native list, and the highlight would leave it.
         if (!this.archiveArmed) {
           this.archiveArmed = true
-          this.panel.setToast('Tap Archive again to confirm.')
+          this.render()
         } else {
           void this.archive()
         }
@@ -2757,7 +2777,7 @@ export class App {
       }
       if (this.state === 'settings') return strip(['Settings', 'Glasses display'], ['tap change', 'dbl back'])
       if (this.state === 'settingPick') return strip(['Settings', SETTING_TITLE[this.settingKind]], ['tap pick', 'dbl back'])
-      if (this.state === 'compose') return strip([title, 'Compose'], ['tap pick', 'dbl back'])
+      if (this.state === 'compose') return strip([title, this.archiveArmed ? ARCHIVE_CONFIRM : 'Compose'], ['tap pick', 'dbl back'])
       if (this.state === 'submenu') return strip([title, SUBMENU_TITLE[this.submenuKind]], ['tap pick', 'dbl back'])
       return l
     }
@@ -2801,7 +2821,7 @@ export class App {
         }
       }
       case 'compose':
-        return { kind: 'list', header: `Compose ${HUD.SEP} tap ${HUD.SEP} dbl = back`, items: this.composeLabels() }
+        return { kind: 'list', header: this.archiveArmed ? ARCHIVE_CONFIRM : `Compose ${HUD.SEP} tap ${HUD.SEP} dbl = back`, items: this.composeLabels() }
       case 'submenu':
         return {
           kind: 'list',
@@ -2821,7 +2841,7 @@ export class App {
       case 'question':
         return this.questionLayout()
       case 'replyDetail': {
-        const text = hudSafe(this.promptReply?.text ?? '')
+        const text = this.promptReply?.text ?? ''
         const head = clampBytes(text, DETAIL_BYTES, 'head')
         const body = head === text ? text : `${head}
 ${HUD.ELL} (reply continues)`
@@ -2844,7 +2864,7 @@ ${HUD.ELL} (reply continues)`
           return {
             kind: 'scroll',
             header: this.voicePurpose === 'aside' ? `${HUD.ATTN} Ask aside ${HUD.SEP} stopped` : `${HUD.ATTN} Dictation stopped`,
-            body: text ? `${hudSafe(reason)}\n\n${HUD.USER} ${text}` : hudSafe(reason),
+            body: text ? `${reason}\n\n${HUD.USER} ${text}` : reason,
             footer: text ? `tap = review ${HUD.SEP} dbl = discard` : 'tap = back',
           }
         }
@@ -2889,7 +2909,7 @@ ${HUD.ELL} (reply continues)`
         return {
           kind: 'scroll',
           header: `${APP_TITLE} ${HUD.SEP} error`,
-          body: hudSafe(this.errorMsg),
+          body: this.errorMsg,
           footer: `tap = retry ${HUD.SEP} dbl-tap = exit`,
         }
       case 'boot':
@@ -3050,8 +3070,7 @@ ${HUD.ELL} (reply continues)`
    *  long command off mid-word, with a scrollbar); Details shows all of it. */
   private permissionLayout(): ListLayout {
     const p = this.permEvent?.permissionRequest
-    const tool = p?.toolName ?? 'tool'
-    const name = `${HUD.ATTN} ${clip(tool, 22, HUD.ELL)}`
+    const name = `${HUD.ATTN} ${clip(toolLabel(p?.toolName), 48, HUD.ELL)}`
     const lead = `${name} ${HUD.SEP} `
     const raw = p?.input ? headerInput(p.input, lead) : ''
     const head = fitHeader(raw ? `${lead}${raw}` : name, PERMISSION_HEADER_ROWS)
@@ -3094,7 +3113,7 @@ ${HUD.ELL} (reply continues)`
   /** The armed prompt in full, on a natively-scrolled body (openPromptDetail). */
   private detailLayout(): Layout {
     const ev = this.permEvent
-    const what = !ev ? 'Prompt' : isQuestionRequest(ev) ? 'Question' : clip(ev.permissionRequest?.toolName ?? 'tool', 30, HUD.ELL)
+    const what = !ev ? 'Prompt' : isQuestionRequest(ev) ? 'Question' : clip(toolLabel(ev.permissionRequest?.toolName), 30, HUD.ELL)
     return {
       kind: 'scroll',
       header: `${HUD.ATTN} ${what} ${HUD.SEP} details`,
@@ -3112,7 +3131,7 @@ ${HUD.ELL} (reply continues)`
     return {
       kind: 'scroll',
       header: `? Aside ${HUD.SEP} not in the transcript`,
-      body: hudSafe(a ? `${HUD.USER} ${a.question}\n\n${reply}` : '(nothing asked)'),
+      body: a ? `${HUD.USER} ${a.question}\n\n${reply}` : '(nothing asked)',
       footer: `${this.attnPrefix()}${done ? `tap = ask more ${HUD.SEP} ` : ''}dbl = back`,
     }
   }
@@ -3135,7 +3154,8 @@ ${HUD.ELL} (reply continues)`
       lines.push(`context ${ctx.percent}% ${HUD.SEP} ${tokens(ctx.usedTokens)} of ${tokens(ctx.maxTokens)}`)
     } else lines.push('context usage unavailable')
     for (const c of this.info?.context?.categories ?? []) lines.push(`${c.name} ${tokens(c.tokens)}`)
-    if (s?.rateLimit) lines.push(rateLimitLabel(s))
+    const limit = s ? rateLimitLabel(s) : ''
+    if (limit) lines.push(limit)
     if (s?.needsAction) lines.push('', `${HUD.ATTN} ${s.needsAction}`)
     else if (s?.summary) lines.push('', s.summary)
     if (this.tasks.length) {
@@ -3147,7 +3167,7 @@ ${HUD.ELL} (reply continues)`
     return {
       kind: 'scroll',
       header: `${HUD.SYS} ${clip(s?.title ?? 'session', 34, HUD.ELL)}`,
-      body: hudSafe(lines.join('\n')),
+      body: lines.join('\n'),
       footer: `${this.attnPrefix()}tap = refresh ${HUD.SEP} dbl = back`,
     }
   }
@@ -3177,10 +3197,9 @@ ${HUD.ELL} (reply continues)`
   }
 
   /** The one-time release-notice interstitial: title + body (+ command) on a
-   *  natively-scrolled body. Text is authored for the panel, so `hudSafe` folds
-   *  the typography (em dashes, curly quotes) the HUD font can't draw; the
-   *  command is included verbatim — ugly wrapped, but the screen is then
-   *  self-contained (glasses.ts byte-clamps the body under the firmware cap). */
+   *  natively-scrolled body. The command is included verbatim — ugly wrapped,
+   *  but the screen is then self-contained (glasses.ts byte-clamps the body
+   *  under the firmware cap). */
   private noticeLayout(): Layout {
     const n = this.noticeQueue[0]
     if (!n) return { kind: 'scroll', header: `${HUD.ATTN} Notice`, body: '(none)', footer: 'tap = back' }
@@ -3188,15 +3207,13 @@ ${HUD.ELL} (reply continues)`
     return {
       kind: 'scroll',
       header: `${HUD.ATTN} Notice ${HUD.SEP} from this update`,
-      body: hudSafe(body),
+      body,
       footer: `tap = got it ${HUD.SEP} dbl = later`,
     }
   }
 
   private composeLabels(): string[] {
-    // Labels from the frozen snapshot taken on entry (see `composeItems`). The
-    // two-tap archive confirm is surfaced via a toast, not a relabel, so the
-    // native list isn't rebuilt (which would reset the firmware's row highlight).
+    // Labels from the frozen snapshot taken on entry (see `composeItems`).
     return this.composeItems.map((a) => a.label)
   }
 
@@ -3370,18 +3387,20 @@ type QuestionRow =
  *  proportional and rows are lost to wrapping, so a char budget either cut a
  *  header short above an empty row or let it spill into a scrollbar. */
 function fitHeader(text: string, maxRows: number): { text: string; rows: number } {
-  let fitted = clip(text, 80 * maxRows, HUD.ELL)
+  let fitted = clip(hudSafe(text), 80 * maxRows, HUD.ELL) // folded: what is measured is what is drawn
   while (stripRows(fitted) > maxRows && fitted.length > 8) fitted = clip(fitted, fitted.length - 3, HUD.ELL)
   return { text: fitted, rows: Math.min(maxRows, stripRows(fitted)) }
 }
 /** A tool's whole input for the details screen: the field the prompt's header
- *  starts with first, then the rest, each under its name. */
-function inputDetail(input: Record<string, unknown> | null): string {
+ *  starts with first, then the rest, each under its name. An MCP tool's full
+ *  name leads: the header may have had to clip its server's. */
+function inputDetail(tool: string, input: Record<string, unknown> | null): string {
   const fields = Object.entries(input ?? {}).filter(([, v]) => v != null && v !== '')
-  if (fields.length === 0) return '(no input)'
+  const name = toolLabel(tool) === tool ? [] : [tool]
+  if (fields.length === 0) return [...name, '(no input)'].join('\n\n')
   const lead = INPUT_KEYS.find((k) => fields.some(([name]) => name === k))
   fields.sort(([a], [b]) => Number(b === lead) - Number(a === lead))
-  return fields.map(([name, v]) => `${name}: ${typeof v === 'string' ? v : JSON.stringify(v)}`).join('\n\n')
+  return [...name, ...fields.map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)].join('\n\n')
 }
 /** A question for the details screen: its text and each option's full description. */
 function questionDetail(questions: DialogQuestion[], index: number): string {
@@ -3402,7 +3421,7 @@ function optionLabel(o: DialogOption): string {
 function promptGist(ev: RcEvent): string {
   const p = ev.permissionRequest
   const q = p?.questions?.[0]
-  return clip(q?.question || q?.header || p?.prompt || p?.toolName || 'a prompt', 48, HUD.ELL)
+  return clip(q?.question || q?.header || p?.prompt || toolLabel(p?.toolName ?? 'a prompt'), 48, HUD.ELL)
 }
 /**
  * The blocking controls in `events` that nothing after them resolves, oldest

@@ -151,7 +151,7 @@ PORT = 8790
 TOKEN = ""
 VERBOSE = False
 
-VALID_MODES = {"default", "plan", "acceptEdits", "bypassPermissions"}
+VALID_MODES = {"default", "plan", "acceptEdits", "auto", "bypassPermissions"}
 # Effort levels a worker accepts remotely ("auto" maps to None: an explicit null
 # effortLevel clears back to the model default).
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
@@ -270,6 +270,25 @@ def session_to_json(s: dict) -> dict:
     }
 
 
+def _text(ev: Event) -> str:
+    """What ``ev`` says to a reader. The worker also writes to the model in the
+    user slot, flagged ``isSynthetic``: a compaction's summary, a skill's
+    instructions, an image's dimensions. Nobody said those, so they are blank,
+    and both of the app's surfaces drop a user event without text."""
+    if ev.type == "user" and ev.payload.get("isSynthetic"):
+        return ""
+    return ev.text()
+
+
+def _task_summary(ev: Event) -> Optional[str]:
+    """The summary of a finished BACKGROUND task. Workers post the same event
+    for every foreground command, with an empty ``output_file``: that one is
+    already in the transcript as the tool call it was."""
+    if ev.subtype != "task_notification" or ev.payload.get("output_file") == "":
+        return None
+    return ev.payload.get("summary") or ev.payload.get("status")
+
+
 def _is_transcript(ev: Event) -> bool:
     """Whether a reader would call ``ev`` part of the conversation: something
     said, a tool run, a turn's end. Settings snapshots, control traffic,
@@ -278,7 +297,7 @@ def _is_transcript(ev: Event) -> bool:
         return True
     if ev.type == "assistant":
         return bool(ev.text().strip() or ev.tool_uses())
-    return ev.type == "user" and bool(re.sub(r"<local-command-caveat>.*?</local-command-caveat>", "", ev.text(), flags=re.S).strip())
+    return ev.type == "user" and bool(re.sub(r"<local-command-caveat>.*?</local-command-caveat>", "", _text(ev), flags=re.S).strip())
 
 
 def _assistant_model(ev: Event) -> Optional[str]:
@@ -442,7 +461,7 @@ def event_to_json(ev: Event) -> dict:
         "subtype": ev.subtype,
         "role": ev.role,
         "source": ev.source,
-        "text": ev.text(),
+        "text": _text(ev),
         "toolUses": [
             {"name": t.get("name"), "input": t.get("input"), "id": t.get("id")}
             for t in ev.tool_uses()
@@ -464,7 +483,7 @@ def event_to_json(ev: Event) -> dict:
         "tasks": _tasks(ev),
         "parentToolUseId": ev.payload.get("parent_tool_use_id"),
         "systemStatus": ev.payload.get("status") if ev.type == "system" else None,
-        "taskSummary": (ev.payload.get("summary") or ev.payload.get("status")) if ev.subtype == "task_notification" else None,
+        "taskSummary": _task_summary(ev),
     }
 
 
@@ -1134,8 +1153,9 @@ def _resolve_token(cli_token: Optional[str], open_mode: bool) -> tuple[str, str]
     strength = f"GENERATED {words}-word passphrase, ~{round(words * math.log2(len(WORDS)))}-bit"
     try:
         store.parent.mkdir(parents=True, exist_ok=True)
+        store.touch()
+        os.chmod(store, 0o600)  # before the token is in it
         store.write_text(token + "\n")
-        os.chmod(store, 0o600)
         return token, f"{strength} — saved to {store}"
     except OSError:
         return token, f"{strength} — could not persist, so it will CHANGE next run"

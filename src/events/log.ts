@@ -8,8 +8,8 @@
 // pages we hand it whole-line WINDOWS (tailRows / tailWindow / windowBefore /
 // windowFrom) sized to a byte budget, never splitting a line.
 
-import { renderEventParts, packToolChain } from './format'
-import { byteLen, clampBytes, HUD } from '../glasses'
+import { renderEventParts, packToolChain, retells } from './format'
+import { byteLen, clampBytes, hudSafe, HUD } from '../glasses'
 import type { RcEvent } from '../rc/types'
 
 /** Cap on rendered lines kept — a long session can't grow the log unbounded. */
@@ -68,9 +68,10 @@ export class EventLog {
       this.seen.add(e.sequenceNum)
     }
     if (e.type === 'conversation_reset' && !e.parentToolUseId) this.dropLines()
+    // Folded here, not only on its way to the glass: the live tail is measured.
     const parts = renderEventParts(e)
-    const text = e.parentToolUseId && parts.text ? `Subagent: ${parts.text}` : parts.text
-    const tools = e.parentToolUseId ? parts.tools.map((t) => `Subagent ${t}`) : parts.tools
+    const text = hudSafe(e.parentToolUseId && parts.text ? `Subagent: ${parts.text}` : parts.text)
+    const tools = parts.tools.map((t) => hudSafe(e.parentToolUseId ? `Subagent ${t}` : t))
     if (!text && tools.length === 0) return true // drops without breaking the chain
     if (text) {
       this.chainStart = -1
@@ -81,6 +82,7 @@ export class EventLog {
       // history-window indices stay valid — and a line that differs at all
       // (say an init after a model switch) still gets its own block.
       if (tools.length === 0 && text === this.foldLine) {
+        if (retells(e)) return true
         this.foldCount++
         this.lines[this.lines.length - 1] = `${text} x${this.foldCount}`
         return true

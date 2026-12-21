@@ -119,6 +119,33 @@ class BridgeTests(unittest.TestCase):
         self.assertIn(b"session not active", self.request("stream")[2])
         self.assertEqual(self.request("events")[0], 409)
 
+    def test_what_the_worker_tells_the_model_is_not_the_conversation(self):
+        def user(text, **extra):
+            return bridge.Event({"type": "user", "message": {"content": [{"type": "text", "text": text}]}, **extra})
+
+        summary = user("This session is being continued", isSynthetic=True)
+        self.assertEqual(bridge.event_to_json(summary)["text"], "")
+        self.assertFalse(bridge._is_transcript(summary))
+        said = user("Fix the tests")
+        self.assertEqual(bridge.event_to_json(said)["text"], "Fix the tests")
+        self.assertTrue(bridge._is_transcript(said))
+
+    def test_only_a_background_task_reports_that_it_finished(self):
+        def done(**extra):
+            return bridge.event_to_json(bridge.Event(
+                {"type": "system", "subtype": "task_notification", "status": "completed", **extra}))["taskSummary"]
+
+        self.assertIsNone(done(summary="Run the tests", output_file=""))  # a foreground command
+        self.assertEqual(done(summary="Tests finished", output_file="/tmp/a.output"), "Tests finished")
+        self.assertEqual(done(output_file="/tmp/a.output"), "completed")
+        self.assertEqual(done(summary="From an older worker"), "From an older worker")
+
+    def test_permission_modes(self):
+        for mode in ("default", "plan", "acceptEdits", "auto", "bypassPermissions"):
+            self.assertEqual(self.request("permission_mode", {"mode": mode})[0], 200)
+            self.rc.set_permission_mode.assert_called_with("test", mode)
+        self.assertEqual(self.request("permission_mode", {"mode": "dontAsk"})[0], 400)
+
     def test_context_and_plan_shortcuts_use_only_the_named_control(self):
         self.rc.get_context_usage.return_value = {"totalTokens": 4, "maxTokens": 20, "percentage": 20,
                                                    "categories": [{"name": "Messages", "tokens": 4}]}

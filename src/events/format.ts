@@ -19,6 +19,10 @@ import type { ActiveSession, RcEvent, ToolUse, WorkerState } from '../rc/types'
 import { clip, HUD } from '../glasses'
 import { TOOL_ARG_CHARS, HUD_CHARS_PER_ROW } from '../config'
 
+/** The longest line a background task's summary takes in the log. An agent's is
+ *  its whole report, in Markdown. */
+const TASK_LINE_CHARS = 140
+
 /** A trimmed string field, or '' if absent/blank/not a string. */
 function str(v: unknown): string {
   return typeof v === 'string' && v.trim() ? v.trim() : ''
@@ -27,7 +31,8 @@ function str(v: unknown): string {
 /**
  * Strip Markdown syntax that is pure noise on the HUD while keeping the prose.
  * Not a full parser — just the common markers: fenced code, headings, emphasis,
- * inline code, blockquotes, list bullets (→ the safe `·`), and link syntax.
+ * inline code, blockquotes, list bullets (→ the safe `·`), tables and link
+ * syntax.
  */
 export function cleanProse(text: string): string {
   return (
@@ -42,6 +47,10 @@ export function cleanProse(text: string): string {
       .replace(/`([^`]+)`/g, '$1') // inline code
       // Headings: drop the leading #'s but keep the title text.
       .replace(/^#{1,6}[ \t]+/gm, '')
+      // Rules, and the row under a table's heading; then a table row's cells,
+      // which wrap, so no column would line up → `a · b · c`.
+      .replace(/^[ \t]*(?:([-*_])(?:[ \t]*\1){2,}|\|?(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*(?::?-+:?)?)[ \t]*(?:\n|$)/gm, '')
+      .replace(/^[ \t]*\|(.+)\|[ \t]*$/gm, (_, row: string) => row.split('|').map((c) => c.trim()).filter(Boolean).join(` ${HUD.SEP} `))
       // Bold / italic markers (leave lone *'s inside words alone-ish).
       .replace(/\*\*([^*]+)\*\*/g, '$1')
       .replace(/__([^_]+)__/g, '$1')
@@ -94,13 +103,25 @@ export function workerNotes(text: string): string[] | null {
   const t = text.trim()
   if (t.startsWith('<task-notification>')) {
     return [...t.matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)].map(([, block]) => {
-      const summary = /<summary>([\s\S]*?)<\/summary>/.exec(block)?.[1]?.replace(/\s+/g, ' ').trim()
+      const summary = /<summary>([\s\S]*?)<\/summary>/.exec(block)?.[1]?.trim()
       const status = /<status>([^<]*)<\/status>/.exec(block)?.[1]?.trim()
-      return summary || `background task ${status || 'finished'}`
+      return taskLine(summary ?? '') || `background task ${status || 'finished'}`
     })
   }
   if (/^\[Request interrupted by user[^\]]*\]$/.test(t)) return ['interrupted']
   return null
+}
+
+/** A background task's summary, on one line. */
+function taskLine(summary: string): string {
+  return clip(summary.replace(/\s+/g, ' ').trim(), TASK_LINE_CHARS, HUD.ELL)
+}
+
+/** Whether `e`, reading exactly like the row above it, is that row told again
+ *  rather than a second one: a finished background command arrives as a system
+ *  event and then as a note in the user slot. Neither surface counts it `x2`. */
+export function retells(e: RcEvent): boolean {
+  return e.type === 'user' && workerNotes(e.text) !== null
 }
 
 // ─── Tool chains ─────────────────────────────────────────────────────────────
@@ -188,9 +209,23 @@ function toolChainArg(input: Record<string, unknown> | null): string {
   return ''
 }
 
+/** An MCP tool's server and action, from its `mcp__server__action` name. */
+function mcpParts(name: string | null | undefined): { server: string; action: string } | null {
+  const m = /^mcp__(.+?)__(.+)$/.exec(name ?? '')
+  return m && { server: m[1], action: m[2] }
+}
+
+/** A tool's name for a reader. An MCP tool's leads with what it does,
+ *  `delete_file (google_drive)`: clipped from the front of `mcp__google_drive__…`
+ *  the glasses asked to allow a tool without saying which. */
+export function toolLabel(name: string | null | undefined): string {
+  const mcp = mcpParts(name)
+  return mcp ? `${mcp.action} (${mcp.server})` : name || 'tool'
+}
+
 /** One tool_use → a chain entry: `Read factory.py`, `Bash cargo test`, `TaskCreate`. */
 export function toolChainEntry(t: ToolUse): string {
-  const name = t.name ?? 'tool'
+  const name = mcpParts(t.name)?.action ?? t.name ?? 'tool'
   const arg = clip(toolChainArg(t.input), TOOL_ARG_CHARS, HUD.ELL)
   return arg ? `${name} ${arg}` : name
 }
@@ -238,13 +273,20 @@ export function packToolChain(entries: string[]): string[] {
   return lines
 }
 
+/** A turn's cost as `$0.12`, or '' when there is none to show: a session on a
+ *  Claude plan reports 0 every time. */
+export function costLabel(usd: number | null | undefined): string {
+  return usd != null && usd >= 0.005 ? `$${usd.toFixed(2)}` : ''
+}
+
 /** Cost/turns suffix for a `result` line, e.g. ` · 5 turns · $0.12`, or ''. */
 function usageSuffix(e: RcEvent): string {
   const u = e.usage
   if (!u) return ''
   const bits: string[] = []
-  if (u.numTurns != null) bits.push(`${u.numTurns} turns`)
-  if (u.costUsd != null) bits.push(`$${u.costUsd}`)
+  if (u.numTurns != null) bits.push(`${u.numTurns} turn${u.numTurns === 1 ? '' : 's'}`)
+  const cost = costLabel(u.costUsd)
+  if (cost) bits.push(cost)
   return bits.length ? ` ${HUD.SEP} ${bits.join(` ${HUD.SEP} `)}` : ''
 }
 
@@ -252,7 +294,7 @@ function usageSuffix(e: RcEvent): string {
 function questionSummary(e: RcEvent): string {
   const p = e.permissionRequest
   const q = p?.questions?.[0]
-  const gist = q?.question || q?.header || p?.prompt || p?.toolName || 'a question'
+  const gist = q?.question || q?.header || p?.prompt || toolLabel(p?.toolName ?? 'a question')
   return `${HUD.ATTN} asks: ${clip(gist, 60, HUD.ELL)}`
 }
 
@@ -269,6 +311,29 @@ export interface EventParts {
  *  (stream deltas, tool_result echoes) allocates nothing new. */
 const NOTHING: EventParts = { text: '', tools: [] }
 
+/** The session's last reported rate limit, or '' once that window has reset:
+ *  an idle session keeps reporting the one it last ran under, for weeks. */
+export function rateLimitLabel(session: ActiveSession): string {
+  const limit = session.rateLimit
+  if (!limit) return ''
+  const status = { allowed: 'allowed', allowed_warning: 'near limit', rejected: 'reached' }[limit.status] ?? limit.status
+  if (!limit.resetsAt) return `Rate limit: ${status}`
+  const at = limit.resetsAt * 1000
+  const away = at - Date.now()
+  if (away <= 0) return ''
+  // The day too, for a weekly window: the time alone reads as today's.
+  const day: Intl.DateTimeFormatOptions = away > 86_400_000 ? { weekday: 'short' } : {}
+  return `Rate limit: ${status} (resets ${new Date(at).toLocaleString([], { ...day, hour: '2-digit', minute: '2-digit' })})`
+}
+
+/** What a system event says is going on, or ''. No summary on a finished task
+ *  means it ran in the foreground, where the log has it as a tool call. */
+export function systemActivity(e: RcEvent): string {
+  if (e.subtype === 'status' && e.systemStatus === 'compacting') return 'compacting context'
+  if (e.subtype === 'task_notification') return taskLine(e.taskSummary ?? '')
+  return ''
+}
+
 /**
  * Split ONE RcEvent into its log contributions. `{text:'', tools:[]}` means the
  * event does not appear at all (partial streams, tool_result echoes, control
@@ -276,20 +341,6 @@ const NOTHING: EventParts = { text: '', tools: [] }
  * tool_result lands between every pair of consecutive tool_uses, so treating it
  * as a break would make every chain exactly one tool long.
  */
-export function rateLimitLabel(session: ActiveSession): string {
-  const limit = session.rateLimit
-  if (!limit) return ''
-  const status = { allowed: 'allowed', allowed_warning: 'near limit', rejected: 'reached' }[limit.status] ?? limit.status
-  const reset = limit.resetsAt ? new Date(limit.resetsAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''
-  return `Rate limit: ${status}${reset ? ` (resets ${reset})` : ''}`
-}
-
-export function systemActivity(e: RcEvent): string {
-  if (e.subtype === 'status' && e.systemStatus === 'compacting') return 'compacting context'
-  if (e.subtype === 'task_notification') return e.taskSummary || 'background task updated'
-  return ''
-}
-
 export function renderEventParts(e: RcEvent): EventParts {
   switch (e.type) {
     case 'assistant':
@@ -339,7 +390,7 @@ export function renderEventParts(e: RcEvent): EventParts {
       // turn paused. Questions and tool-permissions get distinct one-liners.
       if (!e.isBlockingControl) return NOTHING
       if (isQuestionRequest(e)) return { text: questionSummary(e), tools: [] }
-      return { text: `${HUD.ATTN} needs you: ${e.permissionRequest?.toolName ?? 'tool'}`, tools: [] }
+      return { text: `${HUD.ATTN} needs you: ${toolLabel(e.permissionRequest?.toolName)}`, tools: [] }
     }
 
     // Partial streaming deltas, control responses, and anything else are noise.
@@ -372,7 +423,7 @@ export function settlesPrompt(e: RcEvent): boolean {
   return e.settlesPrompt ?? e.type === 'control_response'
 }
 
-/** `claude-opus-5-5` → `opus-5-5` (a dated id loses its date); null → '?'. */
+/** `claude-opus-5-6` → `opus-5-6` (a dated id loses its date); null → '?'. */
 export function modelShort(m: string | null | undefined): string {
   if (!m) return '?'
   return m.replace(/^claude-/, '').replace(/-\d{8}$/, '')
@@ -385,7 +436,7 @@ export function modeShort(mode: string | null | undefined): string {
   return mode ?? ''
 }
 
-/** `opus-5-5 · max effort · bypass` — whatever the worker reported. */
+/** `opus-5-6 · max effort · bypass` — whatever the worker reported. */
 export function settingsLine(ws: WorkerState): string {
   const parts = [modelShort(ws.model)]
   if (ws.effort) parts.push(`${ws.effort} effort`)

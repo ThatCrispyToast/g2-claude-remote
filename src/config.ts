@@ -231,13 +231,13 @@ export const TOOL_ARG_CHARS = numEnv(env.VITE_TOOL_ARG_CHARS, 18)
 // ─── Steering vocabulary ─────────────────────────────────────────────────────
 /** Models offered in the Compose → Model submenu (matches the claude-rc web SPA). */
 export const MODELS: ModelChoice[] = [
-  { id: 'claude-opus-5-5', label: 'Opus 5.5' },
-  { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
+  { id: 'claude-opus-5-6', label: 'Opus 5.6' },
+  { id: 'claude-sonnet-5-6', label: 'Sonnet 5.6' },
   { id: 'claude-haiku-5-5', label: 'Haiku 5.5' },
   { id: 'claude-fable-5-2', label: 'Fable 5.2' },
 ]
 /** Permission modes offered in the Compose → Mode submenu. */
-export const MODES: PermissionMode[] = ['default', 'plan', 'acceptEdits', 'bypassPermissions']
+export const MODES: PermissionMode[] = ['default', 'plan', 'acceptEdits', 'auto', 'bypassPermissions']
 /** Effort levels offered in the Compose → Effort submenu. "auto" clears to the
  *  model default. Workers on Claude Code 2.1.30x apply a level for this session
  *  only; older ones fall back to the `/effort` command, which also saves it as

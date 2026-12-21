@@ -4,7 +4,7 @@
 
 import { ASIDE_QUESTIONS, EFFORTS, MODELS, MODES, QUICK_SENDS, SLASH_COMMANDS } from '../config'
 import { modelShort } from '../events/format'
-import { HUD } from '../glasses'
+import { clip, HUD } from '../glasses'
 import type { PermissionMode } from '../rc/types'
 
 export type SubmenuKind = 'model' | 'mode' | 'effort' | 'command' | 'aside'
@@ -12,6 +12,7 @@ export type SubmenuKind = 'model' | 'mode' | 'effort' | 'command' | 'aside'
 export type ComposeAction =
   | { kind: 'prompt'; label: string }
   | { kind: 'send'; label: string; text: string }
+  | { kind: 'resend'; label: string; text: string }
   | { kind: 'voice'; label: string }
   | { kind: 'interrupt'; label: string }
   | { kind: 'info'; label: string }
@@ -32,6 +33,7 @@ export type ComposeAction =
 export function composeActions(opts: {
   voiceAvailable: boolean
   pendingPrompt?: string | null
+  unsent?: string
   pinned?: boolean
 }): ComposeAction[] {
   const actions: ComposeAction[] = []
@@ -39,6 +41,11 @@ export function composeActions(opts: {
   //    waiting on it, so it leads the menu; tapping it reopens the question /
   //    permission screen. Absent when nothing is pending.
   if (opts.pendingPrompt) actions.push({ kind: 'prompt', label: opts.pendingPrompt })
+  //    Then a message that did not get through, to look over and send again.
+  if (opts.unsent) {
+    const gist = clip(opts.unsent.replace(/\s+/g, ' '), 32, HUD.ELL)
+    actions.push({ kind: 'resend', label: `${HUD.ATTN} Resend: ${gist}`, text: opts.unsent })
+  }
   // 1) Dictate — the primary, open-ended input. Top of the list. `»` reads as
   //    "say" (the mic glyph isn't in the firmware font). Omitted with no key.
   if (opts.voiceAvailable) actions.push({ kind: 'voice', label: `${HUD.USER} Dictate a message` })

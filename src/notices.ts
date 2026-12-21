@@ -37,12 +37,13 @@ export interface Notice {
 /** Every notice this build knows, newest first. */
 export const NOTICES: Notice[] = [
   {
-    id: '2026-11-19-bridge-0-7',
+    id: '2026-12-21-bridge-0-9',
     level: 'important',
-    title: 'Messages and session controls',
-    body: 'Claude Code may read messages from this app as coming from a peer session. ' +
-      'Use Open in Claude on the phone to send as yourself or run slash commands. ' +
-      'Context and plan usage are available in Session info. Refresh the bridge for older history and session permission rules.',
+    title: 'Update your bridge',
+    body: 'This version of the app goes with bridge 0.9.0. On the computer your bridge runs on, ' +
+      'stop it and start it again with the command below. ' +
+      'It adds Auto mode and stops showing text you never wrote as your messages. ' +
+      'With an older bridge the rest of the app still works.',
     command:
       'uvx --refresh --from "git+https://github.com/ThatCrispyToast/g2-claude-remote#subdirectory=server" claude-remote-bridge',
   },

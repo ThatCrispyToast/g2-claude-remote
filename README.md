@@ -56,7 +56,8 @@ uvx --from "claude-remote-bridge[local-stt] @ git+https://github.com/ThatCrispyT
 - **Double-tap** to go back, cancel dictation, or set a prompt aside. Reopen
   deferred prompts from Compose.
 - **Long press** on session output to start dictating. Tap to review, long press
-  to add more words, then tap the confirmation to send.
+  to add more words, then tap the confirmation to send. A message that did not
+  get through waits at the top of Compose.
 - Open **Settings** in the last row of the session list to set an idle timeout,
   calibrate tilt-to-wake, or show a notification on the blank screen. The
   phone's Settings screen has the same options. Longer session lists have

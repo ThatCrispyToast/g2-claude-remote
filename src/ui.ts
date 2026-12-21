@@ -35,7 +35,7 @@ import type {
 } from './rc/types'
 import type { Notice } from './notices'
 import { BLANK_AFTER_CHOICES, EFFORTS, MODELS, MODES, PROMPT_TAP_GUARD_MS, QUICK_SENDS, SLASH_COMMANDS, isSlashInput, APP_TITLE, BRIDGE_URL, BRIDGE_TOKEN, DEEPGRAM_API_KEY, STT_LANGUAGE, displaySettings, isSttLanguage, loadRuntimeSettings, saveRuntimeSettings, type DisplaySettings, type RuntimeSettings, type SttSource } from './config'
-import { cleanUserEcho, isQuestionRequest, modelShort, settingsLine, workerNotes, rateLimitLabel, systemActivity } from './events/format'
+import { cleanUserEcho, costLabel, isQuestionRequest, modelShort, rateLimitLabel, retells, settingsLine, systemActivity, toolLabel, workerNotes } from './events/format'
 
 /** A side question on show: asking (answer + error null), answered, or failed. */
 export interface AsideView {
@@ -57,9 +57,10 @@ export interface PanelCallbacks {
   onSelectSession: (sid: string) => void
   /** The Back button in the detail view → return to the list. */
   onBackToList: () => void
-  /** The free-text send box (or a quick-action button) → send `text` verbatim. */
   onTakeGlassesDraft: () => string | null
-  onSend: (text: string) => void
+  /** The free-text send box (or a quick-action button) → send `text` verbatim.
+   *  Resolves false when it did not go. */
+  onSend: (text: string) => Promise<boolean>
   /** Interrupt the running turn. */
   onInterrupt: () => void
   /** A model was picked in the session controls. */
@@ -145,6 +146,7 @@ const MODE_LABELS: Record<string, { short: string; long: string }> = {
   default: { short: 'Ask', long: 'Ask first' },
   acceptEdits: { short: 'Edits', long: 'Accept edits' },
   plan: { short: 'Plan', long: 'Plan mode' },
+  auto: { short: 'Auto', long: 'Auto mode' },
   bypassPermissions: { short: 'Bypass', long: 'Bypass permissions' },
 }
 
@@ -169,7 +171,8 @@ function resultLine(e: RcEvent, ok: boolean): string {
   const bits: string[] = [ok ? 'Done' : `Stopped: ${e.subtype ?? 'error'}`]
   if (u?.numTurns != null) bits.push(`${u.numTurns} turn${u.numTurns === 1 ? '' : 's'}`)
   if (u?.durationMs != null) bits.push(`${(u.durationMs / 1000).toFixed(1)}s`)
-  if (u?.costUsd != null) bits.push(`$${u.costUsd}`)
+  const cost = costLabel(u?.costUsd)
+  if (cost) bits.push(cost)
   return bits.join(' · ')
 }
 
@@ -538,7 +541,7 @@ export class Panel {
     for (const btn of Array.from(root.querySelectorAll<HTMLButtonElement>('[data-quick]'))) {
       btn.addEventListener('click', () => {
         const q = QUICK_SENDS[Number(btn.dataset.quick)]
-        if (q) this.cb.onSend(q.text)
+        if (q) void this.cb.onSend(q.text)
       })
     }
 
@@ -766,7 +769,10 @@ export class Panel {
       this.sendInput?.select()
       return
     }
-    this.cb.onSend(text)
+    const sid = this.currentSid
+    void this.cb.onSend(text).then((sent) => {
+      if (!sent) this.appendDraft(text, sid)
+    })
     if (this.sendInput) {
       this.sendInput.value = ''
       this.sendInput.blur() // dismiss the mobile keyboard
@@ -860,7 +866,7 @@ export class Panel {
     const cmd = this.cmdMatches[i]
     if (!cmd || !this.sendInput) return
     this.hideCommandMenu()
-    this.cb.onSend(`/${cmd.name}`)
+    void this.cb.onSend(`/${cmd.name}`)
     this.sendInput.value = ''
     this.sendInput.blur()
     this.syncComposer()
@@ -1345,7 +1351,8 @@ export class Panel {
     for (const l of v?.info?.usage?.limits ?? []) if (l.percent != null) uc.appendChild(usageRow(limitLabel(l.kind, l.model), l.percent))
     if (ctx?.usedTokens != null && ctx.maxTokens != null) uc.appendChild(noteLine(`${ctx.usedTokens.toLocaleString()} of ${ctx.maxTokens.toLocaleString()} context tokens`))
     for (const c of v?.info?.context?.categories ?? []) uc.appendChild(noteLine(`${c.name} · ${c.tokens.toLocaleString()} tokens`))
-    if (s.rateLimit) uc.appendChild(noteLine(rateLimitLabel(s)))
+    const limit = rateLimitLabel(s)
+    if (limit) uc.appendChild(noteLine(limit))
     if (v?.error) uc.appendChild(noteLine(v.error))
     if (!uc.childElementCount) uc.appendChild(noteLine(v?.loading ? 'Asking the worker…' : 'Context usage unavailable'))
     usage.append(uh, uc)
@@ -1551,6 +1558,7 @@ export class Panel {
     const foldable = node.childElementCount === 0
     const key = foldable ? `${e.parentToolUseId ?? ''}\0${node.className}\0${node.textContent ?? ''}` : ''
     if (foldable && this.lastFold?.key === key) {
+      if (retells(e)) return
       this.lastFold.count++
       this.lastFold.el.textContent = `${this.lastFold.base} ×${this.lastFold.count}`
       return
@@ -1596,12 +1604,17 @@ export class Panel {
   }
 
   /** Put `text` in the send box, after any draft already there, to edit or send
-   *  — where a failed panel dictation hands back what it heard. */
-  appendDraft(text: string): void {
+   *  — where a failed panel dictation or send hands back its words. They stay
+   *  with session `sid` if another has been opened since. */
+  appendDraft(text: string, sid = this.currentSid): void {
     const box = this.sendInput
     if (!box) return
-    const draft = box.value.trimEnd()
-    box.value = draft ? `${draft} ${text}` : text
+    const after = (draft: string): string => (draft.trim() ? `${draft.trimEnd()} ${text}` : text)
+    if (sid && sid !== this.currentSid) {
+      this.drafts.set(sid, after(this.drafts.get(sid) ?? ''))
+      return
+    }
+    box.value = after(box.value)
     this.syncComposer()
   }
 
@@ -1705,7 +1718,7 @@ export class Panel {
     }
     const sheet = this.presentPrompt('permission', p.toolUseId ?? `${p.toolName}\0${formatInput(p.input)}`)
     if (!sheet) return
-    const tool = p.toolName ?? 'this tool'
+    const tool = p.toolName ? toolLabel(p.toolName) : 'this tool'
     // What the tool says it is doing: a phrase (Bash's) sits under the title.
     // A long one goes in the card below, which scrolls: the head does not, and
     // one long enough pushed Allow and Deny off the screen.
@@ -2109,7 +2122,7 @@ function renderEventNode(e: RcEvent): HTMLDivElement | null {
         const gist = p?.questions?.[0]?.question || p?.questions?.[0]?.header || p?.prompt || 'a question'
         row.textContent = `Asked you: ${gist}`
       } else {
-        row.textContent = `Asked to use ${p?.toolName ?? 'a tool'}`
+        row.textContent = `Asked to use ${p?.toolName ? toolLabel(p.toolName) : 'a tool'}`
       }
       return row
     }
@@ -2132,7 +2145,7 @@ function toolGroup(tools: RcEvent['toolUses']): HTMLDivElement {
     head.className = 'tool-head'
     const name = document.createElement('span')
     name.className = 'tool-name'
-    name.textContent = t.name ?? 'Tool'
+    name.textContent = t.name ? toolLabel(t.name) : 'Tool'
     const arg = document.createElement('span')
     arg.className = 'tool-arg'
     arg.textContent = toolArg(t.input)

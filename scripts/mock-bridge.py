@@ -145,11 +145,11 @@ TASK_NOTIFICATION = (
 
 def build_world(question: dict[str, Any] | None) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     sessions = [
-        _session("session_mock_api", "api-refactor", "running", "claude-opus-5-5", 0, effort="xhigh", context=62,
+        _session("session_mock_api", "api-refactor", "running", "claude-opus-5-6", 0, effort="xhigh", context=62,
                  summary="Checkout API on the new session store; fixing the coupon totals test"),
-        _session("session_mock_docs", "docs-site", "idle", "claude-sonnet-5-5", 42, effort="medium", context=9,
+        _session("session_mock_docs", "docs-site", "idle", "claude-sonnet-5-6", 42, effort="medium", context=9,
                  summary="Getting-started guide proofread: four typos, one broken link"),
-        _session("session_mock_pay", "payment-service", "requires_action", "claude-opus-5-5", 3, effort="high",
+        _session("session_mock_pay", "payment-service", "requires_action", "claude-opus-5-6", 3, effort="high",
                  context=31, summary="Rate limiter passes tests; staging deploy waiting on approval",
                  needs_action="approve the staging deploy (./scripts/deploy.sh staging)"),
     ]
@@ -160,8 +160,8 @@ def build_world(question: dict[str, Any] | None) -> tuple[list[dict[str, Any]], 
         blocker["sessionRule"] = "Bash(./scripts/deploy.sh staging)"
     events = {
         "session_mock_api": [
-            _event(1, "system", subtype="init", model="claude-opus-5-5",
-                   state=_state("claude-opus-5-5", "xhigh", "acceptEdits")),
+            _event(1, "system", subtype="init", model="claude-opus-5-6",
+                   state=_state("claude-opus-5-6", "xhigh", "acceptEdits")),
             _event(2, "user", text="Refactor the checkout API to use the new session store"),
             _event(
                 3,
@@ -182,8 +182,8 @@ def build_world(question: dict[str, Any] | None) -> tuple[list[dict[str, Any]], 
             ),
         ],
         "session_mock_docs": [
-            _event(1, "system", subtype="init", model="claude-sonnet-5-5",
-                   state=_state("claude-sonnet-5-5", "medium", "default")),
+            _event(1, "system", subtype="init", model="claude-sonnet-5-6",
+                   state=_state("claude-sonnet-5-6", "medium", "default")),
             _event(2, "user", text="Proofread the getting-started guide"),
             _event(
                 3,
@@ -198,8 +198,8 @@ def build_world(question: dict[str, Any] | None) -> tuple[list[dict[str, Any]], 
             _event(5, "user", text=TASK_NOTIFICATION, source="worker"),
         ],
         "session_mock_pay": [
-            _event(1, "system", subtype="init", model="claude-opus-5-5",
-                   state=_state("claude-opus-5-5", "high", "default")),
+            _event(1, "system", subtype="init", model="claude-opus-5-6",
+                   state=_state("claude-opus-5-6", "high", "default")),
             _event(2, "user", text="Ship the rate limiter to staging"),
             _event(3, "assistant", text="Tests pass. Deploying to staging next."),
             _event(4, "control_request", control=blocker),

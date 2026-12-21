@@ -147,7 +147,13 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
 ## HUD gotchas
 
 - **The firmware font has NO emoji and NO dingbats** (`✓ ✗ ⚠ ⚙ … › •` render as
-  nothing). Every HUD glyph must come from the `HUD` set in `glasses.ts`
+  nothing). `glasses.ts` folds everything it writes to a text container or a
+  list through `hudSafe` (backtick → `'`, `✓` → `√`, `⚠` → `!`, …), so callers
+  don't: fold earlier only where text is measured (`EventLog`, `fitHeader`) or
+  compared with the glass. Until 1.14.0 each screen had to remember to, and a
+  permission's header lost a command's backticks. The simulator of 2026-12
+  draws `… › •`, dashes and curly quotes; the ASCII folds stay, since the
+  hardware's font is unverified. The app's own HUD glyphs come from the `HUD` set
   (`● ○ ! ◆ ◇ ☉ » ▶ ■ ← ·`). Ground truth: `nickustinov/even-g2-notes`
   (`docs/display.md`). **`ui.ts` is exempt** — the panel is a real browser
   WebView; rich glyphs there are intended, and it formats events itself
@@ -197,7 +203,7 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
   only ever rewrites tail lines so frozen history-window indices stay valid.
 - **Workers persist a fresh `system/init` on EVERY controller attach AND every
   model / mode / effort change — it's a settings snapshot, so render it as one
-  (`☉ opus-5-5 · max effort · bypass`, via `settingsLine`) and fold repeats.**
+  (`☉ opus-5-6 · max effort · bypass`, via `settingsLine`) and fold repeats.**
   Confirmed live (2026-08-21 and 2026-10-16, raw wire data): each claude.ai open
   of a session sends an `initialize` control_request (often twice), and the
   worker's reply mints one or two `system/init` events — same CLI `session_id`,
@@ -222,6 +228,21 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
   the HUD with tag soup under a `»`, as if the wearer had said it. `workerNotes`
   returns one line per block (several can share an event) and drops what
   follows them, which is addressed to the model.
+- **The worker also writes to the MODEL there, flagged `isSynthetic`:** a
+  compaction's summary, a skill's instructions, an image's dimensions. The
+  bridge (0.9.0) blanks their text, which both surfaces already drop, and
+  leaves them out of `_is_transcript`. Before, a session opened after a
+  compaction showed its summary as the wearer's own message.
+- **`task_notification` is posted for FOREGROUND commands too**, told apart only
+  by an empty `output_file` (2.1.354: 37 of 41 in a live sample). The bridge
+  gives a `taskSummary` to the background ones alone; one line for each command
+  broke up the tool chains. A background command is reported a second time by
+  its user-slot note, in the same words, and `retells` keeps both surfaces from
+  counting that as `x2`.
+- **An MCP tool is named by what it does** (`toolLabel`: `delete_file (server)`;
+  a chain entry has the action alone). `mcp__server__action` clipped at the
+  front of a permission's header asked to allow a tool without saying which.
+  Details leads with the raw name.
 - **A list's header strip is one line unless the layout asks for more**
   (`headerRows`, up to 3; `glasses.ts` grows the strip and shrinks the list).
   Only the prompt screens ask: a strip overflowing its height gets a scrollbar
@@ -571,6 +592,14 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
   a wearer who never looked at the phone took a send that never left for one
   that had. The note has the strip to itself (it is one line), and goes with
   its session, or when a send gets through.
+- **A message that didn't go keeps its words.** `send` resolves false, and the
+  caller holds on to them: from the glasses in `unsent` (one per session),
+  which leads Compose as `! Resend: …` and goes back through the confirm
+  screen; from the panel in the send box. Until 1.14.0 a dropped connection
+  took a finished dictation with it.
+- **Archive's second tap is asked for in the strip** (or the text header), a
+  separate container, so the list keeps its highlight. The prompt used to be a
+  toast on the phone. Any other row stands it down.
 - **Cancel returns to `pendingSend.back`:** the Compose menu for a canned send
   (so re-pick is one tap; `listSelectIndex` is reset to match the rebuilt list),
   the live session for a dictation (its mic is already closed). `backToList`
@@ -625,7 +654,7 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
   `uvx --refresh` their bridge for the ≥2.1.220 send fix, rule 4). A bridge
   update carries every earlier fix, so a new "update your bridge" notice
   REPLACES the older ones rather than stacking a second card with the same
-  command (1.11.0 ships one, for bridge 0.7.0). Ship a
+  command (1.14.0 ships one, for bridge 0.9.0). Ship a
   notice by appending to the baked `NOTICES` list + a version bump — there is
   NO fetch and NO bridge route, so never add a server side to this. On the
   panel it's a slim dismissible card above the session list (accent wash for

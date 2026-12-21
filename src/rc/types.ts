@@ -5,7 +5,7 @@
 export type SessionStatus = 'active' | 'archived' | string
 export type WorkerStatus = 'idle' | 'running' | 'requires_action' | string
 export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected' | string
-export type PermissionMode = 'default' | 'plan' | 'acceptEdits' | 'bypassPermissions'
+export type PermissionMode = 'default' | 'plan' | 'acceptEdits' | 'auto' | 'bypassPermissions'
 /** Effort levels settable remotely; null = auto (the model default). */
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type Decision = 'allow' | 'deny'
