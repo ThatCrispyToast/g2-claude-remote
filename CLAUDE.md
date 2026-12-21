@@ -130,9 +130,14 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
   env beats `.env.local`). A tap on a real session list can fire into a live
   session, and `assets/store/` must never show real session names — the repo is
   public. The mock pins and unpins, and pings like the real bridge. The store
-  shots are staged this way: `--question` blocks
-  payment-service on an AskUserQuestion instead of a Bash permission, and a long
-  `VITE_QUICK_SENDS` text stages the confirm screen.
+  shots are staged this way: `--multi` blocks payment-service on a pick-any
+  AskUserQuestion instead of a Bash permission, and the mock's bridge dictation
+  hears the same sentence with no mic, which stages the dictation and confirm
+  screens once `claude-remote.settings` in the simulator's localStorage has
+  `"sttSource":"bridge"`. The simulator's frames are transparent (pure green,
+  brightness in the alpha channel), and the listing takes them that way. The
+  copies in `assets/store/` are flattened onto black, since the README shows
+  one on a light page.
 - **No Even App (plain browser) = panel-only mode** — the SDK's bridge object
   still initializes, but with no Flutter handler its native calls come back
   empty (`postMessage: Flutter handler not available`), so the glasses/gesture/

@@ -5,9 +5,9 @@ For driving the app (dev server, simulator, browser) with no Claude login and
 nothing real to steer, and for staging the store screenshots in assets/store/
 (the repo is public, so never shoot real sessions). It implements the read side
 of the bridge API with the shapes in src/rc/types.ts, answers side questions
-and session info with canned replies, carries out a `/clear` send the way a real
-worker does, pins and unpins, accepts (and ignores) every other POST, and takes
-any token.
+and session info with canned replies, hears the same sentence in every bridge
+dictation, carries out a `/clear` send the way a real worker does, pins and
+unpins, accepts (and ignores) every other POST, and takes any token.
 
     python3 scripts/mock-bridge.py [--port 8791] [--question | --multi]
     VITE_BRIDGE_URL=http://localhost:8791 VITE_BRIDGE_TOKEN=x npm run dev
@@ -214,6 +214,9 @@ ASIDE_ANSWER = (
     "Fixing the coupon totals test: the discount was applied before tax. "
     "One more test run, then I'll summarize the diff."
 )
+# What bridge dictation hears, whatever the mic picks up: the first sentence
+# final, the second interim until the dictation is finished.
+DICTATION = ("Continue refining the checkout service.", "Run the unit tests after the changes and report any failures.")
 INFO = {
     "usage": {
         "limits": [
@@ -256,6 +259,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         path = urlparse(self.path).path
+        if path.startswith("/api/stt/"):
+            return self._dictate(path)
         if path.endswith("/send") and json.loads(body).get("text") == "/clear":
             self._clear(path.split("/")[3])
         if path.endswith("/aside"):
@@ -272,7 +277,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path == "/api/whoami":
-            return self._json({"logged_in": True, "subscription": "max"})
+            return self._json({"logged_in": True, "subscription": "max", "local_stt": True})
         if path in ("/api/sessions", "/api/sessions/"):
             return self._json({"sessions": self.sessions})
         m = _R_SESSION.match(path)
@@ -298,6 +303,20 @@ class _Handler(BaseHTTPRequestHandler):
                     {"name": "Messages", "tokens": session["context"]["usedTokens"]}]}, "usage": None, "diff": None})
             return self._json({**INFO, "diff": None} if section == "usage" else INFO)
         return self._json({"session": session})
+
+    def _dictate(self, path: str) -> None:
+        """Bridge dictation with no speech model: DICTATION, in the real replies' shapes."""
+        if path.endswith("/start"):
+            # "loading" keeps the app asking once a second with or without
+            # audio, so the words arrive in a simulator that has no mic.
+            return self._json({"id": "0" * 16, "model": "loading", "protocol": 1})
+        if path.endswith("/cancel"):
+            return self._json({"ok": True})
+        seq = int(parse_qs(urlparse(self.path).query)["seq"][0])
+        first, rest = DICTATION
+        final = ([first] if seq == 0 else []) + ([rest] if path.endswith("/finish") else [])
+        interim = "" if path.endswith("/finish") else rest
+        self._json({"seq": seq, "final": final, "interim": interim, "model": "ready"})
 
     def _clear(self, sid: str) -> None:
         """What a worker persists for `/clear`: the reset, then a zero-turn result."""
