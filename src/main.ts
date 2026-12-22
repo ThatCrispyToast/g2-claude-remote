@@ -286,6 +286,10 @@ export class App {
   // Whether the app is in front on the glasses (FOREGROUND_EXIT / _ENTER): a
   // turn that ends while it isn't has not been read.
   private foreground = true
+  /** When the app last left the front, or came back from the exit dialog. */
+  private leftAt = -Infinity
+  /** When the system exit dialog was asked for, until it is answered (see exit). */
+  private exitAskedAt: number | null = null
   private archiveArmed = false
   // The armed prompt read in full (the 'detail' screen): its text, fixed on
   // entry so the natively-scrolled body never changes under the reader.
@@ -1990,7 +1994,22 @@ export class App {
     // eventType === undefined → coalesce to CLICK.
     const code = envelope.eventType ?? CLICK
     if (GESTURES.has(code)) {
-      if (!this.foreground || this.waking) return
+      const now = performance.now()
+      if (this.exitAskedAt !== null) {
+        // The dialog takes the input while it is up. So a gesture here is the
+        // tail of the double-tap that asked, or the dialog closed without an
+        // event; then only another double-tap acts.
+        if (now - this.exitAskedAt < LIFECYCLE_ECHO_MS) return
+        this.exitDismissed()
+        if (code !== DOUBLE_CLICK) return
+      }
+      if (!this.foreground) {
+        // Only the app in front gets input, so its return went unreported. As
+        // on a blank screen, the gesture brings the page back and no more.
+        if (now - this.leftAt >= LIFECYCLE_ECHO_MS) this.toFront()
+        return
+      }
+      if (this.waking) return
       // A gesture is input: it resets the idle clock. On a blank screen it
       // only wakes it, so a blind tap can't act on a row nobody can see.
       const wasBlank = this.blanked || this.fadeStep > 0
@@ -2006,6 +2025,14 @@ export class App {
         this.cleanup()
         return
       case OsEventTypeList.FOREGROUND_EXIT_EVENT:
+        // One change can be reported twice, about 0.1 s apart.
+        if (performance.now() - this.leftAt < LIFECYCLE_ECHO_MS) return
+        // With the exit dialog up, this is its "No": the app is in front.
+        if (this.exitAskedAt !== null) {
+          this.exitDismissed()
+          return
+        }
+        this.leftAt = performance.now()
         // Backgrounded — never leave the mic hot, nor the voice screen up
         // claiming to listen over a closed one.
         // A stopped dictation has nothing live: it stays up, words and all.
@@ -2018,14 +2045,7 @@ export class App {
         else void this.voice?.cancel()
         return
       case OsEventTypeList.FOREGROUND_ENTER_EVENT:
-        // Back in front: a write made while hidden may have been dropped, which
-        // leaves the mirror invalidated — render() repaints only if so. And an
-        // open session is being read again.
-        this.foreground = true
-        void this.syncImu()
-        this.wake() // a screen that blanked before leaving lights on return
-        this.markRead()
-        this.render()
+        this.toFront() // also sent as the exit dialog comes up; harmless then
         return
       case CLICK:
         this.onTap()
@@ -2046,6 +2066,25 @@ export class App {
       default:
         return
     }
+  }
+
+  /** Back in front: a write made while hidden may have been dropped, which
+   *  leaves the mirror invalidated — render() repaints only if so. And an open
+   *  session is being read again. */
+  private toFront(): void {
+    this.foreground = true
+    void this.syncImu()
+    this.wake() // a screen that blanked before leaving lights on return
+    this.markRead()
+    this.render()
+  }
+
+  /** The exit dialog was answered "No": carry on, on a page built anew. */
+  private exitDismissed(): void {
+    this.exitAskedAt = null
+    this.leftAt = performance.now()
+    this.glasses?.reclaim()
+    this.toFront()
   }
 
   // ── gestures → state machine ───────────────────────────────────────────
@@ -2720,7 +2759,8 @@ export class App {
   /** Root-page exit: request the SYSTEM exit dialog (mode 1). Even Hub review
    *  rejects an immediate mode-0 exit on the root page. The user can cancel
    *  the dialog, so nothing is torn down here — cleanup runs only when the
-   *  confirmed exit arrives as SYSTEM_EXIT_EVENT (or on beforeunload). In
+   *  confirmed exit arrives as SYSTEM_EXIT_EVENT (or on beforeunload), and a
+   *  "No" as FOREGROUND_EXIT, which is why the request is noted. In
    *  panel-only mode there is no system dialog; the Exit button just stops
    *  the app (the browser tab owns the page lifecycle). */
   private async exit(): Promise<void> {
@@ -2728,6 +2768,7 @@ export class App {
       this.cleanup()
       return
     }
+    this.exitAskedAt = performance.now()
     await this.glasses.shutdown(1)
   }
 
@@ -3233,6 +3274,8 @@ ${HUD.ELL} (reply continues)`
     this.displayTimer = null
     this.stopFade()
     this.foreground = false
+    this.exitAskedAt = null
+    this.leftAt = Infinity // for good: no gesture brings it back
     void this.syncImu()
   }
 }
@@ -3246,6 +3289,8 @@ const SESSIONS_PER_PAGE = MAX_LIST_ITEMS - 3
 const SETTINGS_ROW = `${HUD.SYS} Settings`
 /** Gestures: input that resets the idle clock and wakes a blank screen. */
 const GESTURES = new Set<number>([CLICK, DOUBLE_CLICK, SCROLL_UP, SCROLL_DOWN, OsEventTypeList.LONG_PRESS_EVENT])
+/** The firmware repeats a lifecycle event, and trails a gesture, by about 0.1 s. */
+const LIFECYCLE_ECHO_MS = 1000
 /** Screens the wearer is busy on, which never blank by idling. */
 const KEEP_LIT = new Set<State>(['voice', 'confirm', 'permission', 'question', 'detail', 'reply', 'replyDetail', 'calibrate'])
 const DISPLAY_TICK_MS = 1000

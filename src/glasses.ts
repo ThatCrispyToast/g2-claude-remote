@@ -671,6 +671,15 @@ export class GlassesDisplay {
     this.curStrip = ''
   }
 
+  /** The system's exit dialog was over the page and has gone. The host clears
+   *  the page under it, so the next render rebuilds it. Image updates can stay
+   *  refused from then on (seen on Even App 2.2.7), so one more refusal is
+   *  enough to switch the strips to text. */
+  reclaim(): void {
+    this.invalidate()
+    this.imageFailures = IMAGE_FAILURES_MAX - 1
+  }
+
   /** Tear down the glasses page (exit the app). 0 = exit immediately;
    *  1 = system exit-confirm dialog — Even Hub requires 1 on the root page. */
   async shutdown(exitMode = 0): Promise<void> {

@@ -335,6 +335,17 @@ python3 scripts/mock-bridge.py   # fictional sessions → localhost:8791 (any to
   `SYSTEM_EXIT_EVENT` / `beforeunload` only. The simulator doesn't render the
   dialog (it just blanks the glasses page); the confirm layer is only visible
   on hardware via a beta build.
+- **The exit dialog's "No" arrives as `FOREGROUND_EXIT`.** The host sends
+  `FOREGROUND_ENTER` as the dialog comes up, `FOREGROUND_EXIT` on "No" and
+  `SYSTEM_EXIT` on "Yes", each possibly twice about 0.1 s apart, and clears the
+  page under the dialog (`nickustinov/even-g2-notes`, `docs/page-lifecycle.md`).
+  Read as a trip to the background, "No" left 1.12.0 to 1.14.0 ignoring every
+  gesture, and 1.14.0 was rejected for it (2026-12-22). `exitAskedAt` tells the
+  two apart, and `exitDismissed()` rebuilds the page. The same notes saw image
+  updates refused for the rest of the run after a "No", so `reclaim()` lets one
+  more refusal switch the strips to text. Whatever the host sends,
+  `foreground` must never be able to hold input for good: a gesture that comes
+  while it is false, past the echo, brings the page back.
 - **Gesture events are messy:** they arrive as `listEvent` OR `textEvent` OR
   `sysEvent` — coalesce all three. `CLICK_EVENT` is `0`, which protobuf drops,
   so a tap arrives as `eventType === undefined`. Route IMU frames only to tilt wake and calibration.
